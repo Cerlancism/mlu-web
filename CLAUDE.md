@@ -43,7 +43,7 @@ Run everything from the repository root. Python is MSYS2's and is not on Git Bas
 - **Remake the link-preview images:** `python3 -I tools/make_og_images.py` writes `og-image.jpg` (1200×630) in `web/`, `web/mlu1/` and `web/mlu2/`. They are made from the start pages, title bands and sprites. The pages' `og:image` and `og:url` tags give the published site's full addresses, because link previews need absolute URLs.
 - **Test the MLU 1 autopilot:** `node tools/autopilot_sim.mjs --seed 1 --games 3 --ticks 5000000` plays whole games with the autopilot in Node, without a browser.
   - The random numbers are seeded, so a game can be replayed.
-  - It prints progress, then how each game ended, with its time, deepest row, money and score.
+  - It prints progress, then how each game ended, with its time, deepest row, money, score, upgrade tiers and the holes dug in the surface besides the main shaft.
   - It runs the game modules themselves, through `web/mlu1/game.js`, so keep those free of page code.
   - Node is at `/c/Program Files/nodejs/node`.
 - **Build, lint and tests:** there is no build step, linter or test suite. See "Testing in a browser" below.

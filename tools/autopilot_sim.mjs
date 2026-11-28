@@ -6,7 +6,8 @@
 // the autopilot stalls waiting in the base, or for at most --ticks ticks (default 6,000,000,
 // about 28 hours of game time). The random numbers are seeded, so a game can be replayed. It
 // prints progress every --log ticks (default 200,000) and a line per game: how it ended, the
-// time, the deepest row, the money, the score.
+// time, the deepest row, the money, the score, the upgrade tiers and the holes dug in the
+// surface besides the main shaft.
 
 import { pathToFileURL } from 'node:url';
 import { resolve, dirname } from 'node:path';
@@ -98,14 +99,18 @@ function play(seed) {
         + `cargo ${s.cargo}/${s.cargomax} mats ${s.mith}/${s.unob}/${s.adam} nux ${s.nux} | ${ap.status}`);
     }
   }
+  // Holes in the surface besides the main shaft (column 44): the autopilot digs them only when
+  // it is stuck.
+  let holes = 0;
+  for (let x = 0; x < s.map.length; x++) if (x !== 44 && s.map[x][5] === 80) holes++;
   return { seed, end, ticks, time: s.time, deepest, money: s.money, score: s.score,
-    tiers: tiers(s), events };
+    tiers: tiers(s), holes, events };
 }
 
 for (let g = 0; g < games; g++) {
   const r = play(seed0 + g);
   console.log(`seed ${r.seed}: ${r.end}; ${(r.time / 216000).toFixed(2)} h game time, `
     + `deepest ${ft(r.deepest)}, ${usd(r.money)}, score ${r.score.toLocaleString('en')}, `
-    + `tiers ${r.tiers}`);
+    + `tiers ${r.tiers}, surface holes ${r.holes}`);
   if (games === 1) for (const e of r.events) console.log(`    ${e}`);
 }

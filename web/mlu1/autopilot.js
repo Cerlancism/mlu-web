@@ -124,21 +124,43 @@ const G = {
   tel1: 0, tel2: 1, dyn: 2, tnt: 3, hullfix: 4, drillfix: 5, sonb: 6, iceb: 7, coalb: 8,
   petrolr: 9, gasb: 10, nuc: 11, nucx: 12, jet: 13, tractor: 14, ship: 15,
 };
+/** Chance, at most, that a run of failed Teleporter 2 hops strands the pod on its way home. */
+const HOP_RISK = 0.003;
 /**
- * The Teleporter 2s to carry for the way home from row y, with one to spare. Above row 1,100 one
- * brings the pod home. Below it, a teleport lands the pod on a random open tile in the 400 rows
- * above the view, as often as (row / 4 + 250) in 1,000, and the pod teleports again from there.
+ * The Teleporter 2s to carry for the way home from each row. Above row 1,100 one brings the pod
+ * home. Below it, a teleport lands the pod on a random open tile in the 400 rows above the view, as
+ * often as (row / 4 + 250) in 1,000, and the pod teleports again from there. The count for a row
+ * is the fewest hops that fail to bring it home no more often than HOP_RISK. open gives the open
+ * tiles of each row, or null for open tiles spread evenly.
  */
-const TEL_NEED = (() => {
-  const need = new Float64Array(3001);
-  for (let y = 0; y <= 3000; y++) {
-    if (y <= 1100) { need[y] = 1; continue; }
-    const p = Math.min(0.999, (y / 4 + 250) / 1000);
-    need[y] = 1 + p * need[Math.max(1100, y - 200)];
+function hopCounts(open) {
+  const need = new Int32Array(3001);
+  let fail = new Float64Array(3001).fill(1);
+  const sumW = new Float64Array(3002);
+  const sumF = new Float64Array(3002);
+  for (let k = 1; k <= 40; k++) {
+    for (let y = 0; y <= 3000; y++) {
+      const w = open ? (y < open.length ? open[y] : 0) : 1;
+      sumW[y + 1] = sumW[y] + w;
+      sumF[y + 1] = sumF[y] + w * fail[y];
+    }
+    const cur = new Float64Array(3001);
+    for (let y = 1101; y <= 3000; y++) {
+      const top = Math.max(0, idiv(y, 3) * 3 - 6);
+      const lo = Math.max(0, top - 400);
+      const n = sumW[top + 1] - sumW[lo];
+      // With no open tile in reach the teleport goes to the surface.
+      if (n > 0) cur[y] = Math.min(0.999, (idiv(y, 4) + 250) / 1000) * (sumF[top + 1] - sumF[lo]) / n;
+    }
+    for (let y = 0; y <= 3000; y++) if (need[y] === 0 && cur[y] < HOP_RISK) need[y] = k;
+    fail = cur;
   }
+  // Below row 1,000, where earthquakes close the ways up, one to spare.
+  for (let y = 0; y <= 3000; y++) need[y] = Math.max(need[y] || 40, y > 1000 ? 2 : 1);
   return need;
-})();
-const telNeed = (y) => Math.ceil(TEL_NEED[Math.max(0, Math.min(3000, Math.round(y)))]) + 1;
+}
+const TEL_NEED = hopCounts(null);
+const telNeed = (y) => TEL_NEED[Math.max(0, Math.min(3000, Math.round(y)))];
 
 // The Ice9 the pod keeps in hand to work below the Mega cooling system's limit.
 const ICE9_STOCK = 150;
@@ -176,6 +198,15 @@ const LOOK_AHEAD = 5;
 const SHAFT_X = 44;
 // How far a side branch from the way down reaches: the tile beside it.
 const BRANCH_TILES = 1;
+// Footings: the pod cannot dig sideways in the air, so once the shaft is deeper than a row, a
+// branch can leave it there only from a tile already dug beside it. As the shaft goes down, it
+// digs the tile on each side at row 6, the first row a side dig may open, and every few rows
+// below, down to this row, so no row near the surface is shut off for good.
+const FOOT_EVERY = 8;
+const FOOT_END = 300;
+
+// The smallest fuel tank whose climb home may be stretched, once everything above is mined out.
+const STRETCH_TANK = 50;
 
 // The money from which the shaft is kept open below row 1,000 too.
 const SHAFT_MONEY = 5e5;
@@ -233,6 +264,15 @@ class Autopilot {
     this.ends = [];
     this.blocked = { cargo: 0, rad: 0 };
     this.tripEnd = '';
+    // Whether the money is at the super-ship's price, so that much is kept back for it.
+    this.shipSaving = false;
+    this.homeBound = '';    // why the trip ended, after a teleport home, until the base
+    this.homeSearch = false;
+    this.megaCache = null;
+    this.hopCache = null;
+    this.keyCache = null;
+    // Stuck with nothing in reach and nothing to buy: the surface may be broken beside the shaft.
+    this.openSurface = false;
     // Counts for testing: routes dropped off course, stuck spells, side branches taken.
     this.stats = { offRoute: 0, stuck: 0, branches: 0 };
   }
@@ -299,9 +339,17 @@ class Autopilot {
     if (screen !== this.screen) {
       this.releaseAll(s);
       this.path = null;
+      // Back on the start page: the next game, new or loaded, starts with a clean slate.
+      if (screen === 'start' && this.screen) {
+        this.reset();
+        this.deepest = 0;
+        this.stretch = false;
+        this.income = 0.5;
+      }
       if (screen === 'base') this.visit = { sold: false, saved: false, updated: false, n: 0 };
       // What the base buys can bring new tiles into reach, so the next trip searches afresh.
       if (screen === 'base') this.emptyUntil = 0;
+      if (screen === 'base') this.homeBound = '';
       if (screen === 'base' && this.screen === 'play') this.endTrip(s);
       if (this.screen === 'base' && screen === 'play') {
         this.trip = { money: s.money, start: s.time };
@@ -499,9 +547,47 @@ class Autopilot {
 
   // ---- deciding ----
 
+  /** The rows of the Mega parts still in the map, looked up again every few seconds. */
+  megaRows(s) {
+    if (this.megaCache && this.tickNo - this.megaCache.tick < 300) return this.megaCache.rows;
+    const rows = [];
+    for (let x = 0; x < MAP_W; x++) {
+      for (let y = 800; y <= 1200 && y < s.map[x].length; y++) if (s.map[x][y] in MEGA) rows.push(y);
+    }
+    this.megaCache = { rows, tick: this.tickNo };
+    return rows;
+  }
+
+  /**
+   * The Teleporter 2s to carry for the way home from row y. A failed hop lands on an open tile of
+   * the 400 rows above the view, so where the pod has mined out the rows just above it, hops climb
+   * less than with open tiles spread evenly: the larger of the two counts, the map's looked up
+   * again every few seconds.
+   */
+  telAt(s, y) {
+    const r = Math.max(0, Math.min(3000, Math.round(y)));
+    if (r <= 1100) return telNeed(r);
+    if (!this.hopCache || this.tickNo - this.hopCache.tick >= 300) {
+      const rows = Math.min(3001, s.map[0].length);
+      const open = new Float64Array(rows);
+      for (let x = 0; x < MAP_W; x++) {
+        const col = s.map[x];
+        for (let yy = 0; yy < rows; yy++) if (col[yy] === EMPTY) open[yy]++;
+      }
+      this.hopCache = { need: hopCounts(open), tick: this.tickNo };
+    }
+    return Math.max(telNeed(r), this.hopCache.need[r]);
+  }
+
   /** The deepest row the pod can work at with what it has now. */
   floorRow(s) {
-    if (s.explorer) return this.diveReady(s) ? 3000 : 2999;
+    if (s.explorer) {
+      if (this.diveReady(s)) return 3000;
+      // No deeper than the Teleporter 2s in hand can bring it home from, as for the pod.
+      let floor = 2999;
+      while (floor > 1000 && this.telAt(s, floor) > s.tel2) floor -= 10;
+      return floor;
+    }
     return this.limits(s).floor;
   }
 
@@ -523,8 +609,11 @@ class Autopilot {
     // With the Mega cooling system, the whole map: below its limit only digging down and falling
     // can overheat, and each of those is checked against the Ice9 in hand as it is planned.
     const mega = (o.tempmax ?? s.tempmax) >= 1200 && !s.explorer;
+    // Magma's heat overheats the pod at once there, so the margin is narrowed to 20 rows only to
+    // fetch a Mega part that lies in it, with an ice bomb in hand to keep magma off.
+    const near = radRow > 1190 && s.iceb > 0 && this.megaRows(s).some((r) => r > radRow - 200 && r <= radRow - 20);
     const heat = s.ice9 > 30 || mega ? 2998
-      : radRow > 1190 ? Math.max(1190, radRow - 200) : radRow;
+      : radRow > 1190 ? Math.max(1190, radRow - (near ? 20 : 200)) : radRow;
     // Teleporter 1 brings the pod home from down to 8,000 ft, Teleporter 2 from anywhere.
     const tel1 = o.tel1 ?? s.tel1;
     const tel2 = o.tel2 ?? s.tel2;
@@ -539,7 +628,7 @@ class Autopilot {
       const lift = Math.max(1, Math.min(5, jround(-0.04 * idiv(100 * load(use), engmax) + 7)));
       // Stretching the rig, when it has mined out everything above and cannot yet afford to go
       // deeper, lets the climb take more of a tank big enough for the margin.
-      const share = this.stretch && fuelmax >= 200 ? 0.45 : 0.33;
+      const share = this.stretch && fuelmax >= STRETCH_TANK ? 0.45 : 0.33;
       tank = 4 + Math.floor((share * fuelmax) / (use * (50 / lift + 7) * 1.35));
       if (tel1 > 0 && drillmax >= TEL_DRILL) tank = Math.max(tank, 804);
     }
@@ -548,7 +637,7 @@ class Autopilot {
     if (floor > 1000 && (tel2 < 2 || s.hullmax < 300)) floor = 1000;
     // Below row 1,100 Teleporter 2 often lands the pod higher up instead of home: no deeper than
     // the Teleporter 2s in hand can bring it home from.
-    while (floor > 1000 && telNeed(floor) + 1 > tel2) floor -= 10;
+    while (floor > 1000 && this.telAt(s, floor) > tel2) floor -= 10;
     // open: how deep the engine, radiator and tank alone would let it work.
     return { engine, heat, tank, open, floor: Math.max(floor, 6) };
   }
@@ -698,12 +787,16 @@ class Autopilot {
   homeReason(s, x, y) {
     if (s.explorer) {
       if (s.fuel + s.battery < 300 && !this.diveReady(s)) return 'refuel';
+      // Below row 1,000, where earthquakes close the ways up, only with the Teleporter 2s home.
+      if (y > 1000 && !this.diveReady(s) && s.tel2 < this.telAt(s, y)) return 'teleporters';
       return '';
     }
     if (s.fuel + s.battery < this.homeEnergy(s, x, y) + 50 * digUse(y + 1) * 1.2) return 'fuel';
     if (s.hullmax - s.hull < this.hullReserve(s, y) && s.hullfix === 0) return 'hull';
-    if (y > 1000 && s.tel2 < telNeed(y) + 1) return 'teleporters';
-    if (s.drill < wear(0, y + 1) * 2 && s.drillfix === 0) return 'drill';
+    if (y > 1000 && s.tel2 < this.telAt(s, y)) return 'teleporters';
+    // The drill for the deepest row of the trip, and below row 1,000 the drill kept in hand.
+    const dr = Math.max(y + 1, this.tripDeep ?? 0);
+    if (s.drill < wear(0, dr) * 2 + this.drillKept(s, dr) && s.drillfix === 0) return 'drill';
     if (s.tempmax < 1200 && y > heatRow(s) && s.ice9 < iceDrain(y) * (y - heatRow(s)) * this.flyTicks(s) * 2 + 1) {
       return 'ice9';
     }
@@ -714,7 +807,8 @@ class Autopilot {
   decide(s, x, y) {
     this.path = null;
     this.at = 0;
-    const why = this.homeReason(s, x, y);
+    // After a teleport home, which can land the pod away from the base, it goes on to the base.
+    const why = this.homeReason(s, x, y) || (s.explorer && this.diveReady(s) ? '' : this.homeBound);
     if (why) {
       this.goHome(s, x, y, why);
       return;
@@ -825,6 +919,7 @@ class Autopilot {
     const t2 = s.tel2 > 0 && y > 30;
     const need = fly > s.fuel + s.battery;
     if (t1 && (need || pays === 'tel1')) {
+      this.homeBound = why;
       this.tap(s, K.Q);
       this.status = `Teleporting home (${why})`;
       return;
@@ -845,16 +940,31 @@ class Autopilot {
           return;
         }
       }
+      this.homeBound = why;
       this.tap(s, K.W);
       this.status = `Teleporting home (${why})`;
       return;
     }
     const home = (i, tx, ty) => ty === 4 && tx >= 45;
+    // The way home may use the drill kept in hand for it.
+    this.homeSearch = true;
     let plan = this.search(s, x, y, 3, Math.min(2999, y + 3), home);
     if (plan.found < 0 && this.avoid.size > 0) {
       // The tiles set aside after getting stuck may hold the only way up: try them again.
       this.avoid.clear();
       plan = this.search(s, x, y, 3, Math.min(2999, y + 3), home);
+    }
+    if (plan.found < 0) {
+      // The way up may lead back down first, as deep as the trip came.
+      plan = this.search(s, x, y, 3, Math.min(2999, Math.max(y + 3, this.tripDeep ?? 0) + 20), home);
+    }
+    this.homeSearch = false;
+    if (plan.found < 0 && this.canTeleport(s, y)) {
+      // No way home at all: any teleporter will do.
+      this.homeBound = why;
+      this.tap(s, s.tel1 > 0 && (y - 4) * 10 <= 8000 ? K.Q : K.W);
+      this.status = `Teleporting home (${why})`;
+      return;
     }
     if (plan.found >= 0) {
       this.path = this.route(plan, plan.found);
@@ -954,7 +1064,9 @@ class Autopilot {
     if (v === 47) return s.explorer || s.mith >= 150 ? 0 : 1.5e6;
     if (v === 48) return s.explorer || s.unob >= 75 ? 0 : 3e6;
     if (v === 49) return s.explorer || s.adam >= 100 ? 0 : 2e6;
-    if (v in BOMBS) return s.nux < DIVE_NUX + 2000 ? BOMBS[v] * 4000 : 0;
+    // Martian bombs are for the super-ship, which digs them out far more cheaply: before it, the
+    // Ice9 and the trips go on its materials.
+    if (v in BOMBS) return s.explorer && s.nux < DIVE_NUX + 2000 ? BOMBS[v] * 4000 : 0;
     if (v === LAVA && s.explorer) {
       return s.battery < s.batmax - 110 && s.nux >= DIVE_NUX ? 1e6 : 0;
     }
@@ -1194,8 +1306,8 @@ class Autopilot {
               && (ex ? safeFall(ux, uy) : m[ux][uy + 1] !== MAGMA)) {
             visit(u + MAP_W, du + 4, FALL, u);
           }
-        } else if (!this.avoided(ux, uy + 1) && (uy > 4 || ux === SHAFT_X)) {
-          // The surface is broken only by the main shaft.
+        } else if (!this.avoided(ux, uy + 1) && (uy > 4 || ux === SHAFT_X || this.openSurface)) {
+          // The surface is broken only by the main shaft, unless the pod is stuck without it.
           // A fall into magma after the dig is safe only once an ice bomb has frozen it.
           const fallBad = isOpen(m[ux][uy + 2] ?? 0) && !safeFall(ux, uy + 1);
           const freeze = fallBad && !ex && s.iceb > 0 && m[ux][uy + 2] === MAGMA;
@@ -1226,6 +1338,8 @@ class Autopilot {
             if (uy <= 4) visit(u + dx, du + 18, AIR, u);
             continue;
           }
+          // In the air the pod sinks a little between presses of Up: that is a fall too.
+          if (!support && !this.heatOk(s, uy + 1, 0, 100)) continue;
           visit(u + dx, du + (support ? 11 : 18), support ? DRIVE : AIR, u);
         } else if (support && uy >= 6) {
           const fallBad = nOpenBelow && !safeFall(nx, uy);
@@ -1239,14 +1353,24 @@ class Autopilot {
     return { dist, prev, how, energy, top, rows, found };
   }
 
+  /**
+   * The drill kept in hand below row 1,000, without repair kits: a Teleporter 2 hop can land
+   * the pod in a closed pocket, and the drill digs it out to an open tunnel.
+   */
+  drillKept(s, y) {
+    return y > 1000 && s.drillfix === 0 && !s.explorer ? 30 * wear(0, y) : 0;
+  }
+
   avoided(x, y) {
     const t = this.avoid.get(y * MAP_W + x);
     return t !== undefined && t > this.tickNo;
   }
 
   heatOk(s, row, extra, ticks) {
-    // A plan is followed some time after it is made: Ice9 for 2,000 ticks more.
-    if (s.ice9 > iceDrain(row) * (ticks + 2000) + 0.5) return true;
+    // A plan is followed some time after it is made: Ice9 for 2,000 ticks more. The super-ship
+    // may be in magma all that time, which drains Ice9 faster.
+    const drain = iceDrain(row) + (s.explorer ? 0.003 : 0);
+    if (s.ice9 > drain * (ticks + 2000) + 0.5) return true;
     return tempAt(row + 0.2) + extra <= s.tempmax;
   }
 
@@ -1268,7 +1392,7 @@ class Autopilot {
     }
     if (s.drill <= 0 || (isHard(v) && s.drill < 200)) return Infinity;
     const dw = wear(v, y);
-    if (s.drill - dw < 1) return Infinity;
+    if (s.drill - dw < 1 + (this.homeSearch ? 0 : this.drillKept(s, y))) return Infinity;
     // The engine: digging, and also flying with the extra weight.
     let radf = radiator(s, 50, y);
     if (v === 46 && radf > 0) radf = 0.06;
@@ -1298,8 +1422,10 @@ class Autopilot {
     }
     // The Mega cooling system has a high running cost: without the Mega engine, only if the pod can
     // still work as deep with it, teleporters aside, and never with an engine that cannot carry it.
+    // With two Teleporter 2s and the drill for them, the climb home no longer sets the depth.
+    const tels = s.tel2 >= 2 && s.drillmax >= TEL_DRILL ? {} : { tel1: 0, tel2: 0 };
     if (v === 46 && (s.engmax < 1500 || (s.engmax < 3000 && this.limits(s, { radf: 0.06,
-      tempmax: 1200, tel1: 0, tel2: 0 }).floor < this.limits(s, { tel1: 0, tel2: 0 }).floor))) {
+      tempmax: 1200, ...tels }).floor < this.limits(s, tels).floor))) {
       return Infinity;
     }
     const dollars = dw * 3 + 50 * digUse(y) * 2.5 + dmg * 40 + (v === LAVA ? 3000 : 0) + freeze;
@@ -1428,7 +1554,7 @@ class Autopilot {
       && isOpen(m[next.x][next.y + 1] ?? 0));
     // The row checked is the one the planner checked: the tile fallen into, or the one below.
     const dropRow = next.how === FALL ? next.y : next.y + 1;
-    if (!s.explorer && drop && dropRow > heatRow(s) && !this.heatOk(s, dropRow, 0, 100)) {
+    if (drop && dropRow > heatRow(s) && !this.heatOk(s, dropRow, 0, 100)) {
       this.path = null;
       this.keys(s, { up: true });
       return;
@@ -1461,7 +1587,9 @@ class Autopilot {
    * and driven back along, is put into the route, and the way down goes on from where it left.
    */
   sideBranch(s, x, y) {
-    if (s.explorer || y < 6 || !(this.goalScore < Infinity)) return false;
+    if (s.explorer || y < 6) return false;
+    if (this.footings(s, x, y)) return true;
+    if (!(this.goalScore < Infinity)) return false;
     const here = y * MAP_W + x;
     if (this.branchFrom === here && this.tickNo < this.branchUntil) return false;
     this.branchFrom = here;
@@ -1498,6 +1626,30 @@ class Autopilot {
     for (let k = best.d - 1; k >= 0; k--) back.push({ x: x + best.dir * k, y, how: DRIVE, branch: true });
     this.path.splice(this.at, 0, ...best.out, ...back);
     this.stats.branches++;
+    return true;
+  }
+
+  /**
+   * Footings beside the shaft, before its next dig down: at row 6 and every FOOT_EVERY rows below,
+   * the tile on each side, dug out and driven back from, if it has ground under it and is safe
+   * and not rock. The route goes on down from where it left.
+   */
+  footings(s, x, y) {
+    if (x !== SHAFT_X || y > FOOT_END || (y - 6) % FOOT_EVERY !== 0) return false;
+    const m = s.map;
+    // Standing on the shaft's bottom: a side dig needs the ground.
+    if (isOpen(m[x][y + 1])) return false;
+    const tpd = this.ticksPerDollar(s);
+    const steps = [];
+    for (const nx of [x - 1, x + 1]) {
+      const v = m[nx][y];
+      if (isOpen(v) || isHard(v) || isOpen(m[nx][y + 1] ?? 0) || this.avoided(nx, y)) continue;
+      if (this.digCost(s, nx, y, v, false, tpd) === Infinity) continue;
+      steps.push({ x: nx, y, how: DIG_SIDE, branch: true }, { x, y, how: DRIVE, branch: true });
+    }
+    if (steps.length === 0) return false;
+    this.path.splice(this.at, 0, ...steps);
+    this.stats.footings = (this.stats.footings ?? 0) + 1;
     return true;
   }
 
@@ -1549,7 +1701,8 @@ class Autopilot {
     const x = Math.min(47, Math.max(0, jround(s.posx)));
     const air = isOpen(m[x][fy + 1]);
     // In the air the height is held by pressing Up in bursts: it rises slowly and falls fast.
-    const up = air && s.posy > t.y + 0.1;
+    // Over rows too hot to fall into, Up is held throughout.
+    const up = air && (s.posy > t.y + 0.1 || !this.heatOk(s, fy + 1, 0, 0));
     const dx = t.x - s.posx;
     const dir = Math.abs(dx) > 0.06 ? Math.sign(dx) : 0;
     const use = (up ? flyUse(s) : 0) + (dir ? driveUse(s, up) : 0) + radiator(s, 20, s.posy);
@@ -1584,7 +1737,9 @@ class Autopilot {
     // Rock in the shaft: blasted away with dynamite or TNT when that costs less than drilling
     // through it, then the way down is planned again.
     const tpd = this.ticksPerDollar(s);
+    this.homeSearch = this.goal.startsWith('Going home');
     const c = this.digCost(s, t.x, t.y, v, down, tpd);
+    this.homeSearch = false;
     const blast = down && t.x === SHAFT_X && !s.expls ? this.shaftBlast(s, x, y, v, tpd) : null;
     if (blast && blast.cost < 0.5 * c) {
       this.tap(s, blast.key);
@@ -1676,6 +1831,8 @@ class Autopilot {
   /** Notes, on reaching the base, why the trip ended and how long it took. */
   endTrip(s) {
     this.ends.push({ why: this.tripEnd ?? '', rad: this.blocked?.rad ?? 0, full: this.batFull });
+    // A trip that found something to dig is no longer stuck: no new holes in the surface.
+    if (this.tripEnd !== 'nothing left in reach') this.openSurface = false;
     this.batFull = false;
     if (this.ends.length > 4) this.ends.shift();
     this.tripTicks = s.time - this.trip.start;
@@ -1687,7 +1844,8 @@ class Autopilot {
    * ticks. Late in the game the pod sells little, and its money would otherwise seem dear.
    */
   ticksPerDollar(s) {
-    const spare = s.money - (s.money >= 1.02e8 && !s.explorer ? 1e8 : 0);
+    // From $20,000,000, the super-ship's $100,000,000 is not spare: it is what the money is for.
+    const spare = s.money - (!s.explorer && (this.shipSaving || s.money > 2e7) ? 1e8 : 0);
     return 1 / Math.max(0.05, this.income, spare / 1e6);
   }
 
@@ -1713,13 +1871,19 @@ class Autopilot {
     if (!s.explorer && s.mith >= 150 && s.unob >= 75 && s.adam >= 100 && s.money >= 100000000) {
       return { kind: 'buy', tab: 3, row: G.ship, label: 'Buying the super-ship' };
     }
-    // Money for two refills is always kept back.
-    // Once the super-ship's price is in, it is kept for the super-ship.
+    // Once the money reaches the super-ship's price, that much is kept for it.
+    this.shipSaving = s.money >= 1e8 + 2e6 && !s.explorer;
+    // Money for two refills is always kept back. Once the last trip found nothing to dig, an
+    // upgrade that takes the pod deeper may spend all but this visit's refill and repairs: then
+    // it is the only way on. Once the super-ship's price is in, it is kept for the super-ship.
+    const stuck = this.tripTicks < 200 && this.ends.at(-1)?.why === 'nothing left in reach';
     const reserve = repairsCost(s) + 5 * s.fuelmax + 50 + (s.money > 2e6 ? 2e5 : 0)
-      + (s.money >= 1e8 + 2e6 && !s.explorer ? 1e8 : 0);
+      + (this.shipSaving && !s.explorer ? 1e8 : 0);
     const spare = s.money - reserve;
+    // What an upgrade that takes the pod deeper may spend.
+    const deepSpare = stuck ? spare + 5 * s.fuelmax + 30 : spare;
     const lim = this.limits(s);
-    const up = this.nextUpgrade(s, spare);
+    const up = this.nextUpgrade(s, spare, deepSpare);
     if (lim.floor === lim.tank && !s.explorer) {
       const gadget = this.nextGadget(s, spare);
       if (gadget === 'tel1' || gadget === 'tel2') {
@@ -1728,6 +1892,7 @@ class Autopilot {
     }
     if (up) {
       this.stretch = false;
+      this.openSurface = false;
       return { kind: 'buy', tab: 2, col: up[0], row: up[1] - 1,
         label: `Buying an upgrade (${['engine', 'fuel tank', 'cargo bay', 'radiator', 'hull',
           'Bio-X shielding', 'drill', 'battery'][up[0]]})` };
@@ -1739,10 +1904,16 @@ class Autopilot {
     }
     v.updated = true;
     if (!v.saved) return repair(1, 'Saving the game', () => { v.saved = true; });
-    // The last trip found nothing to dig at all, and there is nothing to buy: going out again
-    // would only burn fuel, so it waits.
+    // The last trip found nothing to dig at all, and there is nothing to buy: first it may break
+    // the surface away from the shaft, to reach the rows the shaft and its branches shut off,
+    // then stretch the rig deeper. If neither finds anything, going out again would only burn
+    // fuel, so it waits.
     if (this.tripTicks < 200 && this.ends.at(-1)?.why === 'nothing left in reach') {
-      if (!this.stretch && s.fuelmax >= 200) {
+      if (!this.openSurface) {
+        this.openSurface = true;
+        return { kind: 'leave', label: 'Leaving the base to dig down from the surface' };
+      }
+      if (!this.stretch && s.fuelmax >= STRETCH_TANK) {
         // First, stretch the rig further down.
         this.stretch = true;
         return { kind: 'leave', label: 'Leaving the base to work deeper' };
@@ -1758,15 +1929,16 @@ class Autopilot {
    * pay more; then what made the last trips end early: a full cargo bay, a worn drill,
    * radioactive minerals left behind for want of shielding.
    */
-  nextUpgrade(s, spare) {
+  nextUpgrade(s, spare, deepSpare = spare) {
     const next = (c) => (s[TIER[c]] >= 7 ? 0 : s[TIER[c]] + 1);
     const price = (c, t) => upgradePrice(7 * c + t - 1);
     const amount = (c, t) => upgradeAmount(7 * c + t - 1);
-    const fits = (c, t) => {
-      // A bigger cargo bay or fuel tank must not overload the engine when full.
+    const fits = (c, t, engmax = s.engmax) => {
+      // A bigger cargo bay or fuel tank must not overload the engine when full: the engine in
+      // hand, or the one bought with it.
       const cargo = c === C ? amount(c, t) : s.cargomax;
       const fuel = c === F ? amount(c, t) : s.fuelmax;
-      return load(flyUse(s, cargo, fuel) + driveUse(s, true) + s.radf) <= s.engmax - 5;
+      return load(flyUse(s, cargo, fuel) + driveUse(s, true) + s.radf) <= engmax - 5;
     };
     const capacities = (buy) => {
       const o = {};
@@ -1785,17 +1957,13 @@ class Autopilot {
     }
     const now = this.limits(s);
     this.noDeeper = false;
-    // The hull the working depth needs: gas and lava from 6,000 ft, earthquakes below 10,000.
-    const hullNeed = now.open > 1000 ? 600 : now.open > 600 ? 200 : now.open > 150 ? 30 : 10;
-    if (s.hullmax < hullNeed && next(H)) {
-      return price(H, next(H)) <= spare ? [H, next(H)] : null;
-    }
     // Deeper: the set of engine, radiator and fuel tank upgrades that gains most rows per dollar.
     const sets = [[E], [R], [F], [E, R], [E, F], [R, F], [E, R, F]];
     const options = [];
     for (const set of sets) {
       const buy = set.map((c) => [c, next(c)]);
-      if (buy.some(([c, t]) => !t || (c === F && !fits(c, t)))) continue;
+      const eng = set.includes(E) && next(E) ? amount(E, next(E)) : s.engmax;
+      if (buy.some(([c, t]) => !t || (c === F && !fits(c, t, eng)))) continue;
       const cost = buy.reduce((a, [c, t]) => a + price(c, t), 0);
       const gain = this.limits(s, capacities(buy)).floor - now.floor;
       if (gain > 0) options.push({ buy, cost, gain, ratio: gain / cost });
@@ -1805,6 +1973,28 @@ class Autopilot {
     const worthwhile = options.filter((o) => o.gain >= Math.max(8, 0.08 * now.floor));
     const deeper = worthwhile.sort((a, b) => b.ratio - a.ratio)[0] ?? null;
     this.saving = deeper ? deeper.cost : 0;
+    let later = null;
+    if (!deeper) {
+      // Nothing goes deeper for now, since the tank, or a teleporter in hand, sets the depth:
+      // money is still kept for the engine or radiator the next depth will need. Otherwise
+      // other buys spend it, and once the tank's limit is lifted the pod is held at the engine's
+      // or radiator's row with the rows above it mined out.
+      const eh = Math.min(now.engine, now.heat);
+      later = [[E], [R], [E, R]].map((set) => set.map((c) => [c, next(c)]))
+        .filter((buy) => buy.every(([, t]) => t))
+        .map((buy) => {
+          const l = this.limits(s, capacities(buy));
+          const cost = buy.reduce((a, [c, t]) => a + price(c, t), 0);
+          return { buy, cost, gain: Math.min(l.engine, l.heat) - eh };
+        })
+        .filter((o) => o.gain >= Math.max(8, 0.08 * eh))
+        .sort((a, b) => b.gain / b.cost - a.gain / a.cost)[0] ?? null;
+      if (later) this.saving = later.cost;
+    }
+    // Below row 1,000, where the Teleporter 2s in hand set the floor above what the rig allows:
+    // money is kept for the ones the next rows need, before extras.
+    const tels = this.telStock(s, now) - s.tel2;
+    if (now.floor < this.telOpen(s) && tels > 0) this.saving = Math.max(this.saving, tels * GADGET_PRICE.tel2);
     // When the climb home is the limit and no upgrade goes deeper, or none can be paid for any
     // more by what is left to mine, a pair of teleporters, with the drill they need first.
     // While upgrades still go deeper and can be paid for, the money goes on those.
@@ -1824,7 +2014,19 @@ class Autopilot {
         }
       }
     }
-    if (deeper && deeper.cost <= spare) return deeper.buy[0];
+    // The hull the working depth needs, if it leaves the savings on course: without it the pod
+    // only keeps clear of the digs that would damage it too much.
+    const hullNeed = now.open > 1000 ? 600 : now.open > 600 ? 200 : now.open > 150 ? 30 : 10;
+    // A hull that holds the floor at row 1,000 is itself the way deeper.
+    const hullCaps = s.hullmax < 300 && now.open > 1000 && now.floor <= 1000;
+    if (s.hullmax < hullNeed && next(H) && price(H, next(H)) <= spare
+        && (hullCaps || this.leaves(s, spare - price(H, next(H))))) {
+      return [H, next(H)];
+    }
+    if (deeper && deeper.cost <= deepSpare) return deeper.buy[0];
+    // The engine or radiator the next depth will need, once the money is in: it is bought
+    // in the end anyway.
+    if (later && later.cost <= deepSpare) return later.buy[0];
     // Upgrades for the way trips have been ending, while saving for the deeper set, if they
     // leave the savings on course.
     const ends = this.ends.map((e) => e.why);
@@ -1852,7 +2054,7 @@ class Autopilot {
     }
     // Nothing left to mine above the floor: whatever goes deeper that the money buys now.
     if (count('nothing left in reach') >= 1) {
-      const cheap = options.filter((o) => o.cost <= spare).sort((a, b) => b.ratio - a.ratio)[0];
+      const cheap = options.filter((o) => o.cost <= deepSpare).sort((a, b) => b.ratio - a.ratio)[0];
       if (cheap) return cheap.buy[0];
     }
     return null;
@@ -1860,17 +2062,26 @@ class Autopilot {
 
   /**
    * Whether spending down to spare dollars still leaves the deeper upgrades within reach: what
-   * is left to mine above the floor, with what remains, must pay for them.
+   * is left to mine above the floor that a trip can reach, with what remains, must pay for them.
    */
   leaves(s, spare) {
     if (!this.saving || spare >= this.saving) return true;
     if (this.visit.left === undefined) {
+      // Only what a trip can reach counts: a route to it, and the energy of a full tank and the
+      // battery for the way there and back.
       const m = s.map;
+      const plan = this.search(s, Math.min(47, Math.max(0, jround(s.posx))), jround(s.posy), 3,
+        this.floorRow(s));
+      const have = s.fuelmax + Math.max(0, s.battery) - 0.08 * s.fuelmax - 2;
       let sum = 0;
-      for (let y = 5; y <= this.floorRow(s); y++) {
+      for (let r = 0; r < plan.rows; r++) {
+        const y = plan.top + r;
+        if (y < 5) continue;
         for (let x = 0; x < MAP_W; x++) {
           const v = m[x][y];
-          if (v >= 1 && v <= 41 && (v < 28 || v > 31) && mineralRx(v) <= s.biomax) {
+          const i = r * MAP_W + x;
+          if (v >= 1 && v <= 41 && (v < 28 || v > 31) && mineralRx(v) <= s.biomax
+              && plan.dist[i] < Infinity && 2.4 * plan.energy[i] <= have) {
             sum += idiv(mineralPrice(v) * s.money_factor, 10);
           }
         }
@@ -1880,6 +2091,27 @@ class Autopilot {
     return spare + 0.6 * this.visit.left >= this.saving;
   }
 
+  /**
+   * The Teleporter 2s to keep for the rows the rest of the rig allows: with $5,000,000, for the
+   * deepest of them, and otherwise for 200 rows below the floor, and at least row 1,400.
+   */
+  telStock(s, now) {
+    const open = this.telOpen(s);
+    if (open <= 1000) return 0;
+    const row = s.money > 5e6 ? 2999 : Math.max(1400, now.floor + 200);
+    return this.telAt(s, Math.min(open, row));
+  }
+
+  /**
+   * How deep the rig lets the pod work. Once it has worked below row 1,000, and for the
+   * super-ship, that is with Teleporter 2s in hand: with none left, the climb home sets the
+   * depth, which must not stop it from buying more.
+   */
+  telOpen(s) {
+    const deep = s.explorer || (this.deepest ?? 0) > 1000;
+    return this.limits(s, deep ? { tel2: Math.max(2, s.tel2) } : {}).open;
+  }
+
   /** The next gadget to buy now, or null. */
   nextGadget(s, spare) {
     const want = [];
@@ -1887,7 +2119,9 @@ class Autopilot {
     // more than the teleporter that ends it: otherwise trips below the tank's depth lose money.
     const now = this.limits(s);
     const tripEarns = this.income * Math.max(this.tripTicks ?? 0, 20000);
-    if (now.floor === now.tank && tripEarns > GADGET_PRICE.tel1) {
+    // With nothing left in reach, the teleporters are the one way on, whatever trips earned.
+    const stuck = this.tripTicks < 200 && this.ends.at(-1)?.why === 'nothing left in reach';
+    if (now.floor === now.tank && (tripEarns > GADGET_PRICE.tel1 || stuck)) {
       const t1 = this.limits(s, { tel1: 2 }).floor;
       const t2 = this.limits(s, { tel2: 2 }).floor;
       if (t1 > now.floor && t1 >= t2 - 20) want.push(['tel1', 2, true]);
@@ -1911,9 +2145,10 @@ class Autopilot {
     // The improved reactor doubles the charge, worth it while radioactive metals are left to dig.
     if (s.nuc && this.radioactiveLeft(s) >= 20) want.push(['nucx', 1]);
     // Teleporter 2s enough for the way home from the deepest rows the rest of the rig allows.
-    if (now.open > 1000 && s.hullmax >= 300) {
-      const stock = telNeed(Math.min(now.open, s.money > 5e6 ? 2999 : 1400)) + 1;
-      want.push(['tel2', s.money > 2e7 ? Math.max(15, stock) : Math.max(2, stock)]);
+    const telOpen = this.telOpen(s);
+    if (telOpen > 1000 && s.hullmax >= 300) {
+      const stock = this.telStock(s, now);
+      want.push(['tel2', s.money > 2e7 ? Math.max(15, stock) : Math.max(2, stock), now.floor < telOpen]);
     }
     if (s.hullmax >= 600 && s.money > 1e6) want.push(['hullfix', s.money > 2e7 ? 10 : 3]);
     // The tractor beam, for deep work.
@@ -1922,12 +2157,16 @@ class Autopilot {
     if (s.money > 2e4 && now.open > 100) want.push(['dyn', s.money > 2e7 ? 30 : s.money > 1e6 ? 10 : 3]);
     if (s.money > 5e6 && now.open > 600) want.push(['tnt', s.money > 2e7 ? 30 : 10]);
     if (s.drillmax >= 2000 && s.money > 5e6) want.push(['drillfix', s.money > 2e7 ? 10 : 2]);
-    if (now.floor > 1190 && s.money > 2e5) want.push(['iceb', s.money > 2e7 ? 12 : s.money > 2e6 ? 5 : 2]);
+    if (now.floor >= 1190 && s.money > 2e5) want.push(['iceb', s.money > 2e7 ? 12 : s.money > 2e6 ? 5 : 2]);
     for (const [g, n, deeper] of want) {
-      if (s[g] >= n || GADGET_PRICE[g] > spare) continue;
+      // Teleporter 2s and ice bombs, which the deep work for the super-ship's materials needs,
+      // may take $5,000,000 of the money kept for the super-ship.
+      const may = spare + (this.shipSaving && !s.explorer && (g === 'tel2' || g === 'iceb') ? 5e6 : 0);
+      if (s[g] >= n || GADGET_PRICE[g] > may) continue;
       // A teleporter that is the only way deeper is itself the way to earn more, and a burner
       // pays for itself.
-      const pays = g === 'coalb' || g === 'petrolr' || this.noDeeper || this.telBetter;
+      const pays = g === 'coalb' || g === 'petrolr' || this.noDeeper || this.telBetter
+        || (g === 'tel2' && now.floor < telOpen);
       if ((deeper && pays) || this.leaves(s, spare - GADGET_PRICE[g])) {
         return g;
       }
