@@ -17,8 +17,8 @@ import {
 import { installLeaveGuard } from './guard.js';
 import { installWakeLock } from './wake.js';
 import { createState } from './state.js';
-import { tickPlay } from './pod.js';
-import { stepEffects } from './effects.js';
+import { step } from './game.js';
+import { createAutopilot } from './autopilot.js';
 import { keyDown, keyUp, mouseClick, mouseMove, menuAction, resumed } from './controls.js';
 import { render, snapshot, drawFieldLayer, drawStatusLayer } from './render.js';
 import { FONT_LIST, MENU_TEXT, TOUCH_KEYS } from './data.js';
@@ -63,6 +63,8 @@ function showNextDialog() {
   }));
   dialog.el.hidden = false;
   dialog.buttons.firstChild.focus();
+  // A box the game shows while the autopilot plays closes by itself after a moment.
+  if (d.auto) setTimeout(() => { if (dialog.queue[0] === d) closeDialog(d.buttons[0]); }, 2500);
 }
 
 function closeDialog(answer) {
@@ -72,9 +74,9 @@ function closeDialog(answer) {
   showNextDialog();
 }
 
-function openDialog(title, text, buttons, blocking = false) {
+function openDialog(title, text, buttons, blocking = false, auto = false) {
   return new Promise((resolve) => {
-    dialog.queue.push({ title, text, buttons, blocking, resolve });
+    dialog.queue.push({ title, text, buttons, blocking, auto, resolve });
     if (!dialog.current) showNextDialog();
   });
 }
@@ -128,11 +130,40 @@ const menu = {
   items: [...document.querySelectorAll('#menu-items button')],
 };
 
-/** The check boxes show the game's music and sound switches, the ones on the start page. */
+// The autopilot, a virtual player that the menu switches on and off (see autopilot.js).
+const autopilot = createAutopilot();
+const autopilotBadge = document.getElementById('autopilot');
+
+// The touch overlay and the page's held keys, once they are installed.
+let touchView = null;
+let releaseKeys = () => {};
+
+/** Shows the autopilot's state in the menu bar while it is on, and on the touch overlay. */
+function showAutopilot() {
+  touchView?.setAutopilot(autopilot.on);
+  autopilotBadge.hidden = !autopilot.on;
+  if (autopilot.on && autopilotBadge.textContent !== autopilot.status) {
+    autopilotBadge.textContent = autopilot.status;
+  }
+}
+
+/** Switches the autopilot, from the menu or the touch overlay. */
+function toggleAutopilot(s) {
+  // The player's keys are let go, so that neither holds a key the other cannot release.
+  releaseKeys();
+  autopilot.setOn(s, !autopilot.on);
+  showAutopilot();
+}
+
+/**
+ * The check boxes show the game's music and sound switches, the ones on the start page, and
+ * whether the autopilot is on.
+ */
 function openMenu(s) {
   for (const b of menu.items) {
     const item = b.dataset.item;
     if (item === 'music' || item === 'sounds') b.setAttribute('aria-checked', String(s[item]));
+    if (item === 'autopilot') b.setAttribute('aria-checked', String(autopilot.on));
   }
   menu.list.hidden = false;
   menu.title.setAttribute('aria-expanded', 'true');
@@ -198,6 +229,8 @@ async function runMenuItem(s, item) {
     if (text != null) openDialog('Mission', text, ['OK']);
   } else if (item === 'music' || item === 'sounds') {
     menuAction(s, item, !s[item]);
+  } else if (item === 'autopilot') {
+    toggleAutopilot(s);
   } else if (item === 'snapshot') {
     takeSnapshot(s);
   } else if (item === 'exit') {
@@ -263,12 +296,13 @@ window.addEventListener('keyup', (e) => {
 
 // ---- Start-up -------------------------------------------------------------------------------
 
-/** One game tick: the play update, then what the original updated while drawing. */
+/**
+ * One game tick, with the autopilot's keys first if it is on (see game.js); nothing while a box
+ * opened from the game loop is up.
+ */
 export function tick(s) {
   if (gameBlocked()) return;
-  s.fxLast = {};
-  tickPlay(s);
-  stepEffects(s);
+  step(s, autopilot);
 }
 
 async function main() {
@@ -297,7 +331,7 @@ async function main() {
   const store = createStore(notify);
   const ui = {
     alert(title, text, blocking = false) {
-      openDialog(title, text, ['OK'], blocking);
+      openDialog(title, text, ['OK'], blocking, autopilot.driving(s));
     },
   };
 
@@ -314,15 +348,20 @@ async function main() {
   let prev = null;
 
   installMenu(s);
+  // While the autopilot plays, the player's keys and clicks do not reach the game; on the start
+  // page they do, so that a game can be started for it, unless it is loading its own game. M,
+  // the pause, does reach it: while the pause screen is open the autopilot waits, and the
+  // player's Esc closes it.
+  const passes = (code) => !autopilot.driving(s) || s.status || (code === 77 && !s.menu);
   const input = installInput(canvas, {
-    keyDown: (code) => keyDown(s, code),
-    keyUp: (code) => keyUp(s, code),
-    click: (x, y) => { if (!dialog.current) mouseClick(s, x, y); },
-    move: (x, y) => mouseMove(s, x, y),
+    keyDown: (code) => { if (passes(code)) keyDown(s, code); },
+    keyUp: (code) => { if (passes(code)) keyUp(s, code); },
+    click: (x, y) => { if (!dialog.current && passes(0)) mouseClick(s, x, y); },
+    move: (x, y) => { if (passes(0)) mouseMove(s, x, y); },
     gesture: () => sfx.unlock(),
   });
   let stepSpeed = () => {}; // set once the clock is made
-  installTouch({
+  const touch = installTouch({
     keys: TOUCH_KEYS,
     press: input.press,
     release: input.release,
@@ -330,7 +369,13 @@ async function main() {
     canvas,
     mode: settings.touch,
     speed: { slower: () => stepSpeed(-1), faster: () => stepSpeed(1) },
+    autopilot: { toggle: () => toggleAutopilot(s) },
   });
+  touchView = touch;
+  releaseKeys = () => {
+    touch.reset();
+    input.releaseAll();
+  };
   installLeaveGuard({ inGame: () => !s.startpage && !exiting, ctrlHeld: () => s.ctrl, warn: notify });
   // The screen stays on during a game.
   const wake = installWakeLock({ inGame: () => !s.startpage });
@@ -341,7 +386,8 @@ async function main() {
       prev = snapshot(s);
       tick(s);
       keepSettings();
-      if (++ticks % 30 === 0) wake.update();
+      if (++ticks % 15 === 0) showAutopilot();
+      if (ticks % 30 === 0) wake.update();
     },
     // While a box opened from the game loop is up, the screen keeps the last frame drawn, as
     // the original's loop stood still inside the dialog call.
@@ -386,7 +432,7 @@ async function main() {
 
   // For testing from the console: step(n) runs n ticks and draws, even while the page is hidden.
   window.mlu = {
-    state: s, clock, wake, assets, snapshots,
+    state: s, clock, wake, assets, snapshots, autopilot,
     step(n = 1) {
       for (let i = 0; i < n; i++) {
         prev = snapshot(s);

@@ -24,8 +24,8 @@ Before working on a port, read its specification: [docs/mlu1/specifications.md](
 | `docs/mlu1/specifications.md` | The specification of the MLU 1 web port: how the game behaves and how the port is built. It is kept in step with `web/mlu1/`. |
 | `docs/mlu1/fixes.md` | The bugs in the original that the web port fixes, each with what the original did and what the port does instead. |
 | `docs/mlu1/strategy.md` | How to play MLU 1 well, stage by stage, and the autopilot's rules for it. The MLU 1 autopilot (`web/mlu1/autopilot.js`) follows it, so change both together. |
-| `docs/mlu2/specifications.md`, `docs/mlu2/fixes.md` | The same for MLU 2, kept in step with `web/mlu2/`. |
-| `tools/` | `serve.py`, the local web server; `make_icons.py`, which makes the site icons from the games' sprites; `make_og_images.py`, which makes the link-preview images (both need Pillow); and `autopilot_sim.mjs`, which tests the MLU 1 autopilot without a browser. |
+| `docs/mlu2/specifications.md`, `docs/mlu2/fixes.md`, `docs/mlu2/strategy.md` | The same for MLU 2, kept in step with `web/mlu2/`. The MLU 2 autopilot (`web/mlu2/autopilot.js`) follows `strategy.md`, so change both together. |
+| `tools/` | `serve.py`, the local web server; `make_icons.py`, which makes the site icons from the games' sprites; `make_og_images.py`, which makes the link-preview images (both need Pillow); `autopilot_sim.mjs`, which tests the MLU 1 autopilot without a browser; and `autopilot_sim2.mjs`, the same for MLU 2. |
 | `LICENSE` | GPL-2.0, the license the Motherload Unlimited project declares on SourceForge (<https://sourceforge.net/projects/motherloadunlim>). |
 
 ## Commands
@@ -46,6 +46,10 @@ Run everything from the repository root. Python is MSYS2's and is not on Git Bas
   - It prints progress, then how each game ended, with its time, deepest row, money, score, upgrade tiers and the holes dug in the surface besides the main shaft.
   - It runs the game modules themselves, through `web/mlu1/game.js`, so keep those free of page code.
   - Node is at `/c/Program Files/nodejs/node`.
+- **Test the MLU 2 autopilot:** `node tools/autopilot_sim2.mjs --seed 1 --ticks 2000000 --trips 5` plays a game of MLU 2 with the autopilot in Node.
+  - Saves are kept in memory, so after a loss the autopilot loads its last save as it would in the browser.
+  - It prints progress and the autopilot's counters, then how the game ended, with the furthest column, money, tiers, losses by cause, reloads and saves, each loss's state, and, with `--trips n`, a summary of the trips by why they ended and the last n trips.
+  - It runs the game modules through `web/mlu2/game.js`, so keep those free of page code too.
 - **Build, lint and tests:** there is no build step, linter or test suite. See "Testing in a browser" below.
 
 ## Running the web port
@@ -79,7 +83,7 @@ Run everything from the repository root. Python is MSYS2's and is not on Git Bas
   - Never change behaviour silently.
 - **Specifications:** each port's specification stands on its own.
   - It describes behaviour and design in prose and tables, with no code samples and no references to source files or line numbers. A reader should be able to rebuild the game from it.
-  - The one exception is the MLU 1 autopilot's playing rules: the specification describes the autopilot as a feature and points to "The autopilot's rules" in `docs/mlu1/strategy.md`, which follows the same rules of style. Change `strategy.md` with `web/mlu1/autopilot.js`.
+  - The one exception is each autopilot's playing rules: the specification describes the autopilot as a feature and points to "The autopilot's rules" in the port's `strategy.md`, which follows the same rules of style. Change `strategy.md` with the port's `autopilot.js`.
   - Update the specification and `fixes.md` in the same change as the port. `fixes.md` follows the same rules as the specification.
   - The specification describes the web version's behaviour as it is. It does not say where that differs from the original, and it does not mention `fixes.md`.
 - **Updated stamp:** each launcher's footer shows when its port last changed, as `Updated YYYY-MM-DD-HHMM` (UTC+8), with an ISO `datetime` on its `<time>` element. When a change to a port (`web/mlu1/` or `web/mlu2/`) is committed, set that port's stamp to the commit's time, in the same commit.
