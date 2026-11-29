@@ -57,6 +57,8 @@ async function play(seed) {
   const s = createState({ store, settings: { music: false, sounds: false } });
   for (const c of 'autopilot') keyDown(s, c.toUpperCase().charCodeAt(0));
   keyDown(s, 10);
+  // A head start for testing the later stages: money to buy the upgrades with.
+  if (args.money) s.money = Number(args.money);
   const ap = createAutopilot();
   ap.setOn(s, true);
   const started = performance.now();
@@ -76,7 +78,8 @@ async function play(seed) {
     if (s.storeBusy || s.startpage || s.menu) await null;
     const wasMsg = s.msg;
     step(s, ap);
-    if (s.msg && !wasMsg && losses.length < 8) {
+    if (s.msg && !wasMsg) {
+      if (losses.length >= 12) losses.shift();
       losses.push(`${clock(s)} t=${ticks} ${s.msgstr} at ${s.iposx},${s.iposy} mode ${s.mode} `
         + `temp ${s.temp} load ${s.rpm}/${s.engmax} hull ${s.hull}/${s.hullmax} rx ${s.rx}/${s.biomax} `
         + `fuel ${s.fuel.toFixed(1)} frost ${s.frostlevel} | ${ap.status}`);
@@ -88,6 +91,7 @@ async function play(seed) {
     for (const k of ['engine', 'fueltank', 'cargobay', 'radiator', 'hullx', 'drillx']) {
       note(`${k}${s[k]}`, `${k} tier ${s[k]}`);
     }
+    if (s.menu && !s.startpage && s.baseidx === 1) note('base2', 'entered the second base');
     for (const c of [100, 300, 500, 1000, 1500, 2000, 2603, 3000, 3500, 4000, 4500]) {
       if (s.xmax >= c) note(`x${c}`, `column ${c}`);
     }
@@ -97,7 +101,7 @@ async function play(seed) {
       console.log(`  t=${ticks} (${rate}/s) ${clock(s)} col ${s.iposx} row ${s.iposy} xmax ${s.xmax} `
         + `${usd(s.money)} tiers ${tiers(s)} fuel ${s.fuel.toFixed(0)}/${s.fuelmax} `
         + `cargo ${s.cargo}/${s.cargomax} hull ${s.hull}/${s.hullmax} saves ${s.saves} | ${ap.status}`);
-      const { deaths, ...counts } = ap.stats;
+      const { deaths, tripLog, ...counts } = ap.stats;
       console.log(`    ${JSON.stringify(counts)} losses ${JSON.stringify(deaths)}`);
     }
   }

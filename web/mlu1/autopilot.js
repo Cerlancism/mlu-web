@@ -5,7 +5,7 @@
 //
 // It keeps its own plans here, never in the game state, so snapshots and saves do not hold them.
 
-import { K, MAP_W, MAGMA, EMPTY, GRANITE, MARBLE, LAVA, GAS, ICE9, RW, RH, mineralPrice,
+import { K, MAP_W, MAGMA, EMPTY, GRANITE, MARBLE, LAVA, GAS, ICE9, RW, RH, mineralPrice, mineralName,
   mineralWeight, mineralRx, upgradePrice, upgradeAmount, RADIATOR_COST } from './data.js';
 import { keyDown, keyUp } from './controls.js';
 import { idiv, jround } from './jmath.js';
@@ -1234,7 +1234,7 @@ class Autopilot {
       45: 'the Mega hull', 46: 'the Mega cooling system', 47: 'mithril', 48: 'unobtainium',
       49: 'adamantium', 50: 'Ice9', 51: 'a small bomb', 52: 'a medium bomb', 53: 'a large bomb',
       31: 'lava' };
-    const what = names[v] ?? 'minerals';
+    const what = names[v] ?? (mineralName(v).toLowerCase() || 'minerals');
     const verb = best.beam ? 'Pulling in' : 'Digging for';
     return `${verb} ${what} at ${((ty - 4) * 10).toLocaleString('en')} ft`;
   }

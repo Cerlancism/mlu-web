@@ -50,7 +50,7 @@ This document specifies the web version of Motherload Unlimited 1, "Version 3.1 
 - **Autopilot:** a virtual player that plays the game through to the victory. It follows the strategy for playing well ([strategy.md](strategy.md)).
   - **Keys only:** before each tick it presses and releases the same keys a player would, so the game's rules are unchanged. It can see the whole game state, the map included, and it keeps its plans apart from the game, so snapshots and saves never hold them.
   - **The player's keys:** while it is on, the player's keys, touches and clicks do not reach the game, except on the start page, where they still type a name and start or load a game. Keys held when it is switched on or off are released.
-  - **Indicator:** while it is on, the right of the menu bar shows "Autopilot:" and what it is doing, such as "Digging for minerals at 2,150 ft".
+  - **Indicator:** while it is on, the right of the menu bar shows "Autopilot:" and what it is doing, such as "Digging for gold at 2,150 ft".
   - **The inventory as a pause:** while it plays, the player's M still reaches the game. While the inventory is open the autopilot presses nothing (any key would close it) and shows "Paused while the inventory is open"; the player's keys and clicks then reach the game, and once the inventory is closed it plays on.
   - **Where it waits:** on the start page it waits for a game to be started or loaded. After a game over it waits there too. It stops at the victory transmission and leaves it for the player to close, because closing it ends the game.
   - **Transmissions:** it closes each other transmission two seconds after it appears.
