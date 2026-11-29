@@ -423,6 +423,11 @@ class Autopilot {
     }
     if (this.dodge(s)) return;
     this.dodging = false;
+    // Rain starting or stopping changes the best way, along the surface above all: planned again.
+    if (s.rain !== this.lastRain) {
+      this.lastRain = s.rain;
+      this.path = null;
+    }
     // Stuck: the pod has not moved off its tile for a long time.
     const here = s.iposy * 5000 + s.iposx;
     if (here === this.lastPos) this.still++;
@@ -508,10 +513,36 @@ class Autopilot {
   }
 
   /**
-   * Whether a tile reached du ticks from now, h ticks from home, at row y, leaves a way home: in
-   * the current safe spell, or by waiting at its row for the next one, with spare energy.
+   * The shallowest row at or below y in column x that the pod could dig down to and wait in,
+   * from dt0 ticks from now until dt1: every row on the way safe as it passes, at 60 ticks a
+   * row, and no rock or hazard in the way. Returns { y, ticks, e } or null.
    */
-  returnOk(s, du, h, y, spare) {
+  waitBelow(s, x, y, dt0, dt1) {
+    const m = s.map;
+    for (let wy = y; wy < ROWS - 1; wy++) {
+      const d = dt0 + (wy - y) * 60;
+      if (wy > y) {
+        const v = m[x][wy];
+        if (!isOpen(v) && (v === 28 || v === 29 || v === 30 || v === 31 || v === 33 || (v >= 70 && v <= 74))) {
+          return null;
+        }
+        if (s.mapmode[x][wy] === MAGMA || this.isLava(x, wy) || !this.safeAt(s, x, wy, d)) return null;
+        // The dig itself as the route search would take it: the engine, the drill and the hull.
+        if (!isOpen(v) && this.digCost(s, x, wy, true, tempAt(clockAt(s, d).hrs, x, wy)) === Infinity) return null;
+      }
+      if (this.waitOk(s, wy, d, dt1)) {
+        return { y: wy, ticks: (wy - y) * 60, e: (wy - y) * TICKS[DIG_DOWN] * digUse(0, wy) };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Whether a tile at column x, row y, reached du ticks from now, h ticks from home, leaves a
+   * way home: in the current safe spell, or by waiting for the next one at its row or at a row
+   * below it dug down to, with spare energy.
+   */
+  returnOk(s, du, h, x, y, spare) {
     // A target needs 400 ticks more in hand than the trip needs to go on, so that one chosen
     // stays within reach when the trip plans again on the way to it.
     if (!this.late && s.time + du + RET_K * h + RET_ADD + PICK_SLACK < this.tripEnd) return true;
@@ -523,9 +554,13 @@ class Autopilot {
     const to = this.late ? this.late.to : nxt ? nxt.to : 0;
     if (leave === Infinity || leave + RET_K * h + RET_ADD >= to) return false;
     if (s.time + du + 50 > leave) return false;
-    if (this.waitEnergy(s, y, du, leave - s.time) > spare) return false;
-    // The row must stay safe until the pod has climbed out of it, not just until it sets off.
-    return this.waitOk(s, y, du, leave - s.time + 0.5 * h);
+    // The row waited in must stay safe until the pod has climbed out of it, not just until it
+    // sets off. A row dug down to lengthens the climb.
+    const w = this.waitBelow(s, x, y, du + 60, leave - s.time + 0.5 * (h + (ROWS - y) * TICKS[UP]));
+    if (!w) return false;
+    const h2 = h + (w.y - y) * TICKS[UP];
+    if (leave + RET_K * h2 + RET_ADD >= to) return false;
+    return this.waitEnergy(s, w.y, du + w.ticks, leave - s.time) + w.e <= spare;
   }
 
   /** Energy to stand still at row y from dt0 to dt1 ticks from now, at the temperatures then. */
@@ -546,8 +581,10 @@ class Autopilot {
   /** The highest and lowest temperatures the plans allow. */
   limits(s) {
     // Frost builds below the frost limit: rows that are worked stay above it, and only the
-    // surface rows, passed on the way in and out, may be colder.
-    return { hi: s.tempmax - 12, lo: s.tempmin + 10, loTransit: s.tempmin - 60 };
+    // surface rows, passed on the way in and out, may be colder: 60 degrees without Heating
+    // Units, none with them. Frost grows by a twentieth of the whole cold, not of the cold below
+    // the limit, so below a heater's limit of −225 a long glide would freeze the pod.
+    return { hi: s.tempmax - 12, lo: s.tempmin + 10, loTransit: s.tempmin - (s.heater > 0 ? 0 : 60) };
   }
 
   /** Whether the pod may be at column x, row y dt ticks from now. */
@@ -813,7 +850,7 @@ class Autopilot {
             && !(v >= 70 && v <= 74) && s.mapmode[vx][vy] !== MAGMA && !this.isLava(vx, vy - 1)) {
           // A last resort: dear, so that the way home flies round rather than blasts through.
           const c = TICKS[BLAST] + GADGETPRICE[2] * this.ticksPerDollar(s) + 3000;
-          return { how: BLAST, ticks: c, e: TICKS[BLAST] * 0.0015 };
+          return { how: BLAST, ticks: c, real: TICKS[BLAST], e: TICKS[BLAST] * 0.0015 };
         }
         if (!open || vy < 1) return null;
         return { how: UP, ticks: TICKS[UP], e: TICKS[UP] * (flyUse(s) + extras(s, t)) };
@@ -828,13 +865,14 @@ class Autopilot {
     if (open) {
       const how = support ? DRIVE : AIR;
       const e = TICKS[how] * (driveUse(s, !support) + (support ? 0 : flyUse(s)) + extras(s, t));
-      // In rain the surface rows are struck by lightning and acid: planned through at four
-      // times the cost, except in the air with the Lightning Charger.
-      const wet = s.rain && vy <= 4 && !(s.echarger && how === AIR);
       // Along the surface row, over solid ground, the Jet Glider covers a column in about 5 ticks.
       const glide = how === DRIVE && vy === 4 && this.canGlide(s) && v === SPACE && !isOpen(m[vx][5]);
+      // In rain the surface rows are struck by lightning and acid: planned through at four
+      // times the cost, except in the air or gliding with the Lightning Charger, where
+      // lightning charges the battery, and acid costs only by the time spent.
+      const wet = s.rain && vy <= 4 && !(s.echarger && (how === AIR || glide));
       const ticks = glide ? GLIDE_TICKS : TICKS[how];
-      return { how, ticks: wet ? 4 * ticks : ticks, e: glide ? ticks * glideUse(s) : e };
+      return { how, ticks: wet ? 4 * ticks : ticks, real: ticks, e: glide ? ticks * glideUse(s) : e };
     }
     if (uy <= 4 || !support) return null;
     if (uy === 5 && s.nodig.includes(vx)) return null;
@@ -865,8 +903,9 @@ class Autopilot {
   homeField(s) {
     const { x0, x1, w } = this.win;
     const n = w * ROWS;
-    // The way home is chosen by its cost, which counts a stick of dynamite as extra time, but
-    // dist is the ticks it takes: the waits and the time left are reckoned from that.
+    // The way home is chosen by its cost, which counts a stick of dynamite as extra time and
+    // rain on the surface four times over, but dist is the ticks it takes: the waits and the
+    // time left are reckoned from that.
     const cost = new Float64Array(n).fill(Infinity);
     const dist = new Float64Array(n).fill(Infinity);
     const energy = new Float64Array(n);
@@ -898,7 +937,7 @@ class Autopilot {
         const d = dv + ed.ticks;
         if (d < cost[uI]) {
           cost[uI] = d;
-          dist[uI] = dist[vI] + (ed.how === BLAST ? TICKS[BLAST] : ed.ticks);
+          dist[uI] = dist[vI] + (ed.real ?? ed.ticks);
           energy[uI] = energy[vI] + ed.e;
           next[uI] = vI;
           how[uI] = ed.how;
@@ -948,11 +987,30 @@ class Autopilot {
   }
 
   /**
-   * Whether the climb home from row y, h ticks long, is safe: each row on the way, taken as
-   * climbed at an even pace, is checked at the time the pod passes it. In the evening the upper
-   * rows cool last, so a safe surface on arrival is not enough.
+   * Whether the way home from the pod, h ticks long, is safe: each tile on it is checked at the
+   * time the pod passes it, both at the planned pace and a third slower, since in the evening
+   * arriving early is the danger and in the morning arriving late. The pod climbs first and then
+   * crosses the surface, and in the evening the upper rows cool last, so a safe surface on
+   * arrival is not enough. Without the way home in hand, the rows are taken as climbed at an
+   * even pace, at the pod's column and the base's.
    */
   climbSafe(s, y, h) {
+    const home = this.home;
+    const { x0, x1, w } = this.win ?? {};
+    if (home && s.iposx >= x0 && s.iposx <= x1 && y === s.iposy) {
+      const here = this.idx(s.iposx, y);
+      const d0 = home.dist[here];
+      if (d0 < Infinity) {
+        let ok = true;
+        for (let j = here, guard = 0; j >= 0 && ok && guard < 5000; j = home.next[j], guard++) {
+          const e = d0 - home.dist[j];
+          const xi = j % w;
+          const yy = (j - xi) / w;
+          ok = this.safeAt(s, x0 + xi, yy, e + 60) && this.safeAt(s, x0 + xi, yy, RET_K * e + 60);
+        }
+        return ok;
+      }
+    }
     for (const x of [BASEX[s.baseidx] + 1, s.iposx]) {
       for (let k = 0; k <= 6; k++) {
         const yy = Math.round(y + ((4 - y) * k) / 6);
@@ -1007,10 +1065,16 @@ class Autopilot {
       const until = this.late.leave - s.time + 0.5 * h;
       if (s.time >= this.late.leave && this.climbSafe(s, s.iposy, h)) return 'the surface is safe again';
       if (s.time >= this.late.leave + 6000) return 'the surface is safe again';
-      if (!this.waitOk(s, s.iposy, 0, until)) {
-        // Too hot or cold to wait here: a row that stays safe, if one is near.
-        const ok = (x, yy, d) => isOpen(s.map[x][yy]) && this.waitOk(s, yy, d, until);
+      // The pod's row turns unsafe before the wait ends: it mines on while the row stays safe
+      // long enough to dig down to one that does not, with 900 ticks to spare, then moves.
+      const below = this.waitOk(s, s.iposy, 0, until) ? null : this.waitBelow(s, s.iposx, s.iposy, 0, until);
+      const safeFor = this.rowNext(s, s.iposy)[0] * 300;
+      if (!this.waitOk(s, s.iposy, 0, until) && (!below || safeFor <= below.ticks + 900)) {
+        // Too hot or cold to wait here: a row that stays safe, if one is near, with ground to
+        // stand on.
+        const ok = (x, yy, d) => !isOpen(s.map[x][yy + 1] ?? 0) && this.waitOk(s, yy, d, until);
         if (this.refuge(s, ok, 'Moving to a safe row to wait')) return '';
+        if (below && this.digDown(s, below.y, 'Digging down to a safe row to wait')) return '';
         // With no such row near, it goes home only if the climb is safe: climbing through the
         // midday heat is certain loss, staying is not.
         if (this.climbSafe(s, s.iposy, h)) return 'too hot or cold to wait';
@@ -1021,7 +1085,8 @@ class Autopilot {
       const nxt = this.tl.nxt;
       const leave = nxt ? nxt.from + 200 : Infinity;
       const idle = this.waitEnergy(s, s.iposy, 0, leave - s.time) + idleUse(s) * h;
-      if (nxt && s.dyn >= 2 && s.tempmax >= LATE_RADIATOR && leave + RET_K * h + RET_ADD < nxt.to && this.waitOk(s, s.iposy, 0, leave - s.time + 0.5 * h)
+      if (nxt && s.dyn >= 2 && s.tempmax >= LATE_RADIATOR && leave + RET_K * h + RET_ADD < nxt.to
+          && this.waitBelow(s, s.iposx, s.iposy, 0, leave - s.time + 0.5 * h)
           && s.fuel + s.battery > 1.3 * home.energy[here] + idle + 5) {
         this.late = { leave, to: nxt.to };
         if (this.trip) this.trip.late = true;
@@ -1088,6 +1153,19 @@ class Autopilot {
       }
     }
     return false;
+  }
+
+  /** A route straight down the pod's column to row wy, taken; returns true. */
+  digDown(s, wy, label) {
+    const x = s.iposx;
+    const path = [{ x, y: s.iposy, how: 0 }];
+    for (let k = s.iposy + 1; k <= wy; k++) path.push({ x, y: k, how: isOpen(s.map[x][k]) ? FALL : DIG_DOWN });
+    if (path.length < 2) return false;
+    this.path = path;
+    this.at = 1;
+    this.goal = `${label} at ${this.where(x, wy)}`;
+    this.status = this.goal;
+    return true;
   }
 
   /** Whether the mission in hand, if any, can no longer be finished on this trip. */
@@ -1192,8 +1270,8 @@ class Autopilot {
           diag.reached++;
           if (h === Infinity) diag.noHome++;
           else if (eNeed >= budget) diag.energy++;
-          else if (!this.returnOk(s, du, h, uy, budget - eNeed)) diag.late++;
-          if (h < Infinity && eNeed < budget && this.returnOk(s, du, h, uy, budget - eNeed)) {
+          else if (!this.returnOk(s, du, h, ux, uy, budget - eNeed)) diag.late++;
+          if (h < Infinity && eNeed < budget && this.returnOk(s, du, h, ux, uy, budget - eNeed)) {
             if (wanted?.has(v)) wanted.set(v, wanted.get(v) + 1);
             const score = worth / (du + 30 + Math.max(0, h - hHere));
             if (score > bestScore) {
@@ -1292,7 +1370,7 @@ class Autopilot {
     if (h < Infinity && !this.late && !this.safeAt(s, bx, 4, h) && this.tl.nxt && s.dyn >= 2
         && s.tempmax >= LATE_RADIATOR) {
       const leave = this.tl.nxt.from + 200;
-      if (this.waitOk(s, s.iposy, 0, leave - s.time)
+      if (this.waitBelow(s, s.iposx, s.iposy, 0, leave - s.time)
           && s.fuel + s.battery > 1.3 * home.energy[here] + this.waitEnergy(s, s.iposy, 0, leave - s.time)
             + idleUse(s) * h + 3) {
         this.late = { leave, to: this.tl.nxt.to };
@@ -1806,7 +1884,11 @@ class Autopilot {
    * runs low, then home by Teleporter 2.
    */
   tunnel(s) {
+    if (this.exp.deepWait && this.deepWait(s)) return;
     const why = this.tunnelHome(s);
+    // At the end of the morning spell: down to wait out the heat, and on along the tunnel in the
+    // evening spell, instead of home by Teleporter 2 and back out by another.
+    if (why === 'the spell is ending' && !(this.exp.noDeepUntil > s.time) && this.goDeep(s)) return;
     if (why) {
       this.keys(s);
       this.path = null;
@@ -1843,6 +1925,101 @@ class Autopilot {
       this.status = this.goal;
     }
     this.follow(s);
+  }
+
+  /**
+   * In the tunnel, as its spell ends: a shaft straight down to the shallowest row that stays
+   * safe until the evening spell in the tunnel, with the climb back safe then, and the energy for
+   * the dig down, the wait, the climb and some tunnel after. Under the hill the molten surface
+   * does not fill the shaft in. Taken, it returns true.
+   */
+  goDeep(s) {
+    const x = s.iposx;
+    const y = s.iposy;
+    if (x >= EXP.out - 6 || y < 5) return false;
+    const lim = { hi: s.tempmax - 12, lo: s.tempmin };
+    // The evening: the next time row 5 here is safe for 1,500 ticks.
+    let eve = -1;
+    for (let dt = 1500; dt < DAY_MIN * TICKS_PER_MIN; dt += 150) {
+      if (this.safeAt(s, x, 5, dt, lim) && this.safeAt(s, x, 5, dt + 1500, lim)) {
+        eve = dt;
+        break;
+      }
+    }
+    if (eve < 0) return false;
+    const m = s.map;
+    const stays = (yy, d0, d1) => {
+      for (let d = d0; d < d1; d += 300) if (!this.safeAt(s, x, yy, d, lim)) return false;
+      return this.safeAt(s, x, yy, d1, lim);
+    };
+    for (let wy = y + 1; wy < ROWS - 1; wy++) {
+      const v = m[x][wy];
+      if (!isOpen(v) && (v === 28 || v === 29 || v === 30 || v === 31 || v === 33 || (v >= 70 && v <= 74))) {
+        return false;
+      }
+      if (s.mapmode[x][wy] === MAGMA || this.isLava(x, wy)) return false;
+      const d = (wy - y) * 60;
+      if (!this.safeAt(s, x, wy, d)) return false;
+      const climb = (wy - 5) * TICKS[UP];
+      if (!stays(wy, d, eve + climb)) continue;
+      let ok = true;
+      for (let yy = wy - 1; yy >= 5 && ok; yy--) ok = this.safeAt(s, x, yy, eve + (wy - yy) * TICKS[UP], lim);
+      if (!ok) continue;
+      const need = (wy - y) * TICKS[DIG_DOWN] * digUse(0, wy) + this.waitEnergy(s, wy, d, eve)
+        + climb * flyUse(s) + 150;
+      if (s.fuel + s.battery < 1.2 * need) return false;
+      const path = [{ x, y, how: 0 }];
+      for (let k = y + 1; k <= wy; k++) path.push({ x, y: k, how: isOpen(m[x][k]) ? FALL : DIG_DOWN });
+      this.path = path;
+      this.at = 1;
+      this.home = null;
+      this.exp.deepWait = { until: s.time + eve, row: wy, x, climbing: false };
+      this.stats.deepWaits = (this.stats.deepWaits ?? 0) + 1;
+      this.status = `Expedition: down to row ${wy} to wait out the heat`;
+      return true;
+    }
+    return false;
+  }
+
+  /** The wait deep below the tunnel: down, wait, and back up to it. Returns true while busy. */
+  deepWait(s) {
+    const w = this.exp.deepWait;
+    if (this.path && this.at < this.path.length) {
+      this.follow(s);
+      return true;
+    }
+    // Short of its row, the route dropped: down again, once.
+    if (!w.climbing && s.iposy < w.row && s.iposx === w.x && !w.retried) {
+      w.retried = true;
+      if (this.digDown(s, w.row, 'Expedition: down to wait out the heat')) return true;
+    }
+    // Its tile turning unsafe, or out of fuel: the wait is given up, and the tunnel's rules,
+    // Teleporter 2 home among them, take over.
+    if (!w.climbing && (!this.safeAt(s, s.iposx, s.iposy, 500) || s.fuel + s.battery < 30)) {
+      this.exp.deepWait = null;
+      this.exp.noDeepUntil = s.time + 3000;
+      this.path = null;
+      return false;
+    }
+    if (!w.climbing && s.time < w.until) {
+      this.keys(s);
+      this.path = null;
+      this.status = `Expedition: waiting deep for the evening spell (${this.clockText(s, w.until)})`;
+      return true;
+    }
+    if (!w.climbing && s.iposy > 5) {
+      w.climbing = true;
+      const path = [{ x: s.iposx, y: s.iposy, how: 0 }];
+      for (let k = s.iposy - 1; k >= 5; k--) path.push({ x: s.iposx, y: k, how: UP });
+      this.path = path;
+      this.at = 1;
+      this.status = 'Expedition: back up to the tunnel';
+      this.follow(s);
+      return true;
+    }
+    this.exp.deepWait = null;
+    this.path = null;
+    return false;
   }
 
   /** Why the pod should leave the tunnel now, or ''. */
@@ -2017,6 +2194,14 @@ class Autopilot {
     }
     if (s.batx >= 3 && s.petrolr !== 1 && spare >= GADGETPRICE[11]) {
       return { tab: 3, row: 11, name: 'the Petroleum Refinery', price: GADGETPRICE[11] };
+    }
+    // Heating Units: one once it has the 1,000 L tank, a second once it has the 2,000-point
+    // shielding. Each lowers the frost limit, from −100 to −150 and then −225, so every safe
+    // spell starts earlier in the morning and ends later in the evening, and the deep rows open
+    // sooner; each draws 0.005 energy a tick below −10 degrees.
+    const heaters = s.fueltank >= 5 ? (s.biox >= 5 ? 2 : 1) : 0;
+    if (s.heater < heaters && spare >= GADGETPRICE[17]) {
+      return { tab: 3, row: 17, name: 'a Heating Unit', price: GADGETPRICE[17] };
     }
     // Three sticks of dynamite, once the radiator lets a trip wait deep through midday: the way
     // out is then blasted through the filled-in shaft.
