@@ -501,8 +501,35 @@ class Autopilot {
       this.path = null;
       return true;
     }
-    if (!s.tractor || s.explorer || s.tr || s.mode !== 1 || s.digtimr > 0) return false;
+    // Charging: it stays put while the beam shows, to pull the same lava again.
+    if (this.charging && s.tr) {
+      this.keys(s);
+      this.stuck = 0;
+      return true;
+    }
+    this.charging = false;
+    if (!s.tractor || s.tr || s.mode !== 1 || s.digtimr > 0) return false;
     const m = s.map;
+    if (s.explorer) {
+      // The super-ship charges from lava. The beam gains it 100 charge for 30 and leaves the
+      // lava in place, so one tile beside it fills the battery, where the laser uses the tile up.
+      if (s.battery >= s.batmax - 100 || s.fuel + s.battery < 30 || isOpen(m[x][fy + 1] ?? 0)) return false;
+      for (const [dx, dy, k] of BEAM_DIRS) {
+        const tx = x + dx;
+        const ty = y + dy;
+        // Not up: Up lifts the ship off the ground.
+        if (k === 'up' || tx < 0 || tx >= MAP_W || m[tx][ty] !== LAVA) continue;
+        this.keys(s);
+        this.hold(s, K.CTRL, true);
+        this.keys(s, { [k]: true });
+        this.beamHeld = true;
+        this.charging = true;
+        this.stuck = 0;
+        this.status = 'Charging the battery from lava';
+        return true;
+      }
+      return false;
+    }
     if (isOpen(m[x][fy + 1] ?? 0) || s.fuel + s.battery < 30 + this.homeEnergy(s, x, y)) return false;
     for (const [dx, dy, k] of BEAM_DIRS) {
       const tx = x + dx;
@@ -1067,8 +1094,11 @@ class Autopilot {
     // Martian bombs are for the super-ship, which digs them out far more cheaply: before it, the
     // Ice9 and the trips go on its materials.
     if (v in BOMBS) return s.explorer && s.nux < DIVE_NUX + 2000 ? BOMBS[v] * 4000 : 0;
+    // Lava charges the super-ship's battery (by the beam, from beside it): for the dive, or
+    // instead of a trip home to refuel.
     if (v === LAVA && s.explorer) {
-      return s.battery < s.batmax - 110 && s.nux >= DIVE_NUX ? 1e6 : 0;
+      const want = s.nux >= DIVE_NUX || (s.tractor && s.fuel + s.battery < 2000);
+      return s.battery < s.batmax - 110 && want ? 1e6 : 0;
     }
     return 0;
   }
@@ -1452,6 +1482,33 @@ class Autopilot {
   }
 
   /**
+   * Whether TNT set off with the pod at (x, y) costs less than digging the route's next tiles
+   * that its 5 by 5 would clear. Only with sticks in hand (without, TNT uses the explosives kept
+   * for the mantle), where the blast loses nothing, and where the pod's drop of up to two rows
+   * into the hole cannot overheat it.
+   */
+  routeBlast(s, x, y, tpd) {
+    if (s.tnt <= 0) return false;
+    if (y + 2 > heatRow(s) && !this.heatOk(s, y + 2, 0, 200)) return false;
+    // Magma flows into the holes, and a Teleporter 2 hop lands on open tiles: in the 200 rows
+    // above the Mega cooling's limit, where magma overheats a pod without Ice9, only with Ice9.
+    if (s.tempmax >= 1200 && y + 2 > heatRow(s) - 200 && s.ice9 < 30) return false;
+    let save = 0;
+    let digs = 0;
+    for (let i = this.at; i < this.path.length; i++) {
+      const p = this.path[i];
+      if (Math.abs(p.x - x) > 2 || Math.abs(p.y - y) > 2) break;
+      if (p.how !== DIG_DOWN && p.how !== DIG_SIDE) continue;
+      const c = this.digCost(s, p.x, p.y, s.map[p.x][p.y], p.how === DIG_DOWN, tpd);
+      if (c === Infinity) return false;
+      save += c;
+      digs++;
+    }
+    const cost = TNT_TICKS + GADGET_PRICE.tnt * tpd;
+    return digs >= 2 && save > cost && this.blastOk(s, x, y, 2);
+  }
+
+  /**
    * Whether a blast set off with the pod at (x, y), reaching r tiles (2 for TNT's 5 by 5, 1 for
    * dynamite's 3 by 3), is safe and wastes nothing: no Martian bomb or Ice9 in it, nothing
    * valuable to lose, and no magma in or beside it to flood the tiles it opens.
@@ -1744,6 +1801,12 @@ class Autopilot {
     if (blast && blast.cost < 0.5 * c) {
       this.tap(s, blast.key);
       this.status = `Blasting rock out of the shaft with ${blast.name}`;
+      this.path = null;
+      return;
+    }
+    if (!s.explorer && !s.expls && t.x !== SHAFT_X && this.routeBlast(s, x, y, tpd)) {
+      this.tap(s, K.X);
+      this.status = 'Blasting the way with TNT';
       this.path = null;
       return;
     }
