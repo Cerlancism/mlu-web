@@ -43,6 +43,11 @@ The first section, "Core fixes", lists the fixes to how the game itself runs. Th
 - **Original:** the menu bar's Music and Sounds check boxes kept their own ticks. The start page's Music and Sounds switches did not tick or clear them, and the Music box played or stopped the music without changing the game's music switch. The menu could show music off while it played, and with the switch off a tune started from the box kept playing across screens.
 - **Web version:** the boxes show the game's switches whenever the menu opens, and the Music box sets the music switch as the start page does.
 
+### M did not close the pause screen
+
+- **Original:** M opened the pause screen, but only Esc closed it; pressing M again did nothing. On a touch screen, the Inventory button opened the screen and could not close it.
+- **Web version:** M on the pause screen closes it, as Esc does, so M and the Inventory button open and close it in turn.
+
 ## Economy
 
 ### Bonuses could pay out on every tick
@@ -107,6 +112,11 @@ Each of these threw an error inside the original's game loop, which stopped the 
 
 - **Original:** the Jet Glider carries the pod along the surface until something stops it. The bases at the two ends normally catch it, but once the base at an end had been destroyed, the pod could glide past the edge of the map.
 - **Web version:** the glider stops at the edge.
+
+### The wind blowing the pod off the map
+
+- **Original:** the wind pushes a pod hovering or falling in the surface rows. Wind rises only east of column 500, but it keeps blowing when the pod flies back west, and the first base is entered only from the surface row. A pod in the air over it, in a wind blowing west, was carried past the west edge of the map.
+- **Web version:** the wind never pushes the pod past either edge of the map.
 
 ### Esc during the loot panel
 

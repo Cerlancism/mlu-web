@@ -38,6 +38,7 @@ const { createState } = await mod('state.js');
 const { keyDown } = await mod('controls.js');
 const { step } = await mod('game.js');
 const { createAutopilot } = await mod('autopilot.js');
+const { getName } = await mod('stats.js');
 
 const usd = (n) => `$${Math.round(n).toLocaleString('en')}`;
 const tiers = (s) => ['engine', 'fueltank', 'cargobay', 'radiator', 'hullx', 'biox', 'drillx', 'batx']
@@ -68,6 +69,12 @@ async function play(seed) {
   const events = [];
   const losses = [];
   const seen = new Set();
+  // Missions: offered, and how each ended (finished, or not, on entering a base).
+  const missions = { offered: 0, done: 0, failed: 0, log: [] };
+  let asked = null;
+  let wasLeft = '';
+  let wasMission = false;
+  let wasDone = false;
   const note = (key, text) => {
     if (seen.has(key)) return;
     seen.add(key);
@@ -78,6 +85,23 @@ async function play(seed) {
     if (s.storeBusy || s.startpage || s.menu) await null;
     const wasMsg = s.msg;
     step(s, ap);
+    if (s.is_mission && !wasMission) {
+      missions.offered++;
+      const m = s.mission;
+      asked = { at: clock(s), xmax: s.xmax, bonus: m.bonus,
+        want: m.minarray.slice(0, m.number).map((v, i) => `${m.quantity[i]} ${getName(v)}`) };
+    }
+    if (!s.is_mission && wasMission) {
+      missions[wasDone ? 'done' : 'failed']++;
+      if (asked) {
+        asked.left = wasLeft;
+        asked.done = wasDone;
+        missions.log.push(asked);
+      }
+    }
+    wasLeft = s.is_mission ? s.mission.quantity.slice(0, s.mission.number).join(' ') : '';
+    wasMission = s.is_mission;
+    wasDone = s.is_mission && s.mission.quantity.slice(0, s.mission.number).every((q) => q <= 0);
     if (s.msg && !wasMsg) {
       if (losses.length >= 12) losses.shift();
       losses.push(`${clock(s)} t=${ticks} ${s.msgstr} at ${s.iposx},${s.iposy} mode ${s.mode} `
@@ -105,7 +129,7 @@ async function play(seed) {
       console.log(`    ${JSON.stringify(counts)} losses ${JSON.stringify(deaths)}`);
     }
   }
-  return { seed, end, ticks, s, ap, events, losses };
+  return { seed, end, ticks, s, ap, events, losses, missions };
 }
 
 for (let g = 0; g < games; g++) {
@@ -115,10 +139,17 @@ for (let g = 0; g < games; g++) {
   console.log(`seed ${r.seed}: ${r.end}; ${r.ticks} ticks, ${clock(s)}, furthest column ${s.xmax}, `
     + `${usd(s.money)}, tiers ${tiers(s)}, losses: ${deaths}; reloads ${ap.stats.reloads}, `
     + `restarts ${ap.stats.newGames}, saves used ${ap.stats.saves}, left ${s.saves}, `
-    + `trips ${ap.stats.trips}`);
+    + `trips ${ap.stats.trips}, earned ${usd(s.money + (ap.stats.bought ?? 0))}, `
+    + `missions ${r.missions.offered} offered, ${r.missions.done} done, ${r.missions.failed} not`);
   if (games === 1) for (const e of r.events) console.log(`    ${e}`);
   for (const e of r.losses) console.log(`    lost ${e}`);
   if (ap.lastDiag) console.log(`    last empty trip: ${JSON.stringify(ap.lastDiag)}`);
+  // The last missions: when asked, the furthest column then, the bonus, what was wanted and
+  // what was still wanted when it ended.
+  for (const m of r.missions.log.slice(-10)) {
+    console.log(`    mission ${m.at} xmax ${m.xmax} $${m.bonus}: ${m.want.join(', ')}; `
+      + `${m.done ? 'done' : `left ${m.left}`}`);
+  }
   if (args.trips) {
     const log = ap.stats.tripLog ?? [];
     const by = {};

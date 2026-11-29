@@ -149,7 +149,7 @@ The surface and the ground seen from the side, the pod, the weather and the head
 - **Bonus label:** "Bonus - $n", flashing red and green every 2 ticks in the middle of the screen, for 150 ticks.
 - **Inventory Sphere panel:** a small window listing what an Inventory Sphere gave (section 9), for 100 ticks.
 - **Transmissions:** messages from the bases, shown when the pod first reaches certain columns (section 6) and when it finds a power weapon (section 8), in a large window headed "TRANSMISSION". The play update stops while one is open, but drawing-time updates (explosions, labels, the shield's countdown, meteors) go on. Opening one stops all sound effects. Esc closes it and sets up the next one; no other key does anything meanwhile.
-- **Pause screen:** key M. The screen freezes on a picture of the moment, with a window headed "Game Paused" listing the minerals carried with amounts and weights, the cargo's sale value ("Mineral Profit"), the ship's total weight, the surface temperature at the pod's column and the temperature at the last base visited, the gadgets carried, the burners, reactors, tractor beam and charger owned, the saves left, pictures of the power weapons found, and each upgrade's current name and amount ("Mega" for a Mega part). Nothing moves, not even drawing-time updates, and pop-ups are not drawn. Only Esc does anything: it closes the screen.
+- **Pause screen:** key M. The screen freezes on a picture of the moment, with a window headed "Game Paused" listing the minerals carried with amounts and weights, the cargo's sale value ("Mineral Profit"), the ship's total weight, the surface temperature at the pod's column and the temperature at the last base visited, the gadgets carried, the burners, reactors, tractor beam and charger owned, the saves left, pictures of the power weapons found, and each upgrade's current name and amount ("Mega" for a Mega part). Nothing moves, not even drawing-time updates, and pop-ups are not drawn. Only Esc and M do anything: either closes the screen.
 - **Fatal messages:** "OVERHEAT!", "FUEL TANK EMPTY!", "ENGINE FAILURE!", "SHIP DAMAGED!", "RADIATION EXPOSURE" (without an exclamation mark) and "SHIP FROZEN!" (in blue; the others are red), centred on the screen; and, after loading a modified save, "Save file has been modified! Game session terminated." Play carries on underneath. After 80 more ticks (130 for the modified save) the music stops, the game restarts and the start page appears. While one shows, play keys are ignored, except during "OVERHEAT!". A later message replaces an earlier one's text but the countdown continues. While the pod is drilling, "ENGINE FAILURE!" is not drawn, and it is cancelled if the engine load falls back below 100 % before the dig ends; its countdown runs meanwhile.
 
 ### Bases
@@ -195,7 +195,7 @@ The arrow keys are noted as held on every screen except while a transmission or 
 | Shift | Jet Glider on (only on the surface row) or off, if owned. |
 | D (hold, then release) | Laser cannon, if found: hold to charge, release to fire. |
 | C | Mineral converter on or off (a light on the display). |
-| M | Pause screen. |
+| M | Pause screen; on the pause screen, closes it. |
 | -, = | Game speed one step slower, faster, during a game (section 3); taken by the page, not the game. |
 | Esc | Closes a transmission or the pause screen. |
 | Enter | Closes a pop-up. |
@@ -510,7 +510,7 @@ Weather is worked out in the play update only while the view shows the surface (
 
 - **Starting:** with no wind, each tick east of column 500 has a chance of 0.0005 of wind starting: a speed of 3 to 5 pixels, east or west with equal chance, rising, and a timer of 2,000 to 2,999 ticks.
 - **Changing:** otherwise the timer counts down every tick (whether or not wind blows), and at 0 the wind stops rising. Each tick has a chance of 0.0005 of a speed step: a rising wind gains 1 in strength, up to 20; a falling wind loses 1, and drops to nothing once its strength is under 6.
-- **Effect:** while the pod is hovering, falling or gliding on the surface rows (row 4 or above) with open tiles on both sides, the wind moves it by 0.3 × the speed (truncated) pixels a tick, and the view scrolls if needed.
+- **Effect:** while the pod is hovering, falling or gliding on the surface rows (row 4 or above) with open tiles on both sides, the wind moves it by 0.3 × the speed (truncated) pixels a tick, and the view scrolls if needed. It never moves the pod past either edge of the map.
 - **Picture:** 30 grey dots, 2 pixels square, inside the stretch of open sky, drift sideways by the speed each tick (by at least 10 a tick; a slower wind blowing east is itself raised to 10 by this, section 15). A dot leaving one side comes back at the other. They are drawn only when it is not raining.
 
 ### Rain and lightning

@@ -99,8 +99,11 @@ function shipDamaged(s) {
 
 // The wind pushes a hovering or falling pod near the surface.
 function windDrift(s) {
+  // Fix: the wind never pushes the pod past either edge of the map (see docs/mlu2/fixes.md).
+  const posx = s.posx + 0.02 * toInt(0.3 * s.windspd);
+  if (posx < 0 || posx > 4999) return;
   if (s.wind && s.iposy < 5 && s.map[s.fposx][s.iposy] >= 75 && s.map[s.cposx][s.iposy] >= 75) {
-    s.posx = s.posx + 0.02 * toInt(0.3 * s.windspd);
+    s.posx = posx;
     s.digx = s.digx + toInt(0.3 * s.windspd);
     if (s.digx > RW - 200) {
       scrollRight(s, false);

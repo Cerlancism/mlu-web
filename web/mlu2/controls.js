@@ -77,6 +77,10 @@ export function keyDown(s, code) {
       s.status = false;
       redraw(s);
     }
+  } else if (key === 77 && s.status) {
+    // Fix: M closes the pause screen it opened, as Esc does (see docs/mlu2/fixes.md).
+    s.status = false;
+    redraw(s);
   }
 
   // The high-score tab: scrolling and typing the name.
