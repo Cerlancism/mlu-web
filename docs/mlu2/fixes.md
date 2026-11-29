@@ -16,7 +16,7 @@ The first section, "Core fixes", lists the fixes to how the game itself runs. Th
 ### The Lightning Charger failed while gliding
 
 - **Original:** a lightning strike on a pod with the Lightning Charger charges the battery instead of damaging the hull, but only while the pod was flying up or falling. The Jet Glider holds the pod level, so a gliding pod took the strike as damage.
-- **Web version:** a strike also charges a pod with the Jet Glider switched on.
+- **Web version:** a strike also charges a pod with the Jet Glider switched on, and the charger's antenna, which the original showed only while flying up or falling, shows on the gliding pod too, with its spark during a strike.
 
 ### Sound effects stopped the game
 

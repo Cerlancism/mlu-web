@@ -917,7 +917,7 @@ Things that move smoothly are drawn between their positions at the last two tick
 ### The pod
 
 - **Pictures:** a body by drill tier (a drill head facing the way it faces, or pointing down while drilling down, with three frames cycling every tick of a dig), tracks underneath while on the ground, and a hull overlay by hull tier with a small offset per tier. The pictures for one direction are those of the other mirrored, except the propeller's (section 15).
-- **Flying and falling** show a three-frame propeller, changing every tick while the lift timer counts. The Jet Glider shows its flame behind the pod instead. With the Lightning Charger, an antenna shows while flying or falling, with a spark during a strike.
+- **Flying and falling** show a three-frame propeller, changing every tick while the lift timer counts. The Jet Glider shows its flame behind the pod instead. With the Lightning Charger, an antenna shows on top of the hull while flying, falling or gliding, with a spark during a strike.
 - **Other states:** a pod with no drill points shows a broken drill; at full engine load (over 92 %) the hull shakes by a pixel every tick; with the laser cannon held, the cannon replaces the drill; a frozen pod is a single iced picture; a wrecked pod is a single picture where it was wrecked. A radiation symbol floats above the pod while the radiation is over the limit. The pod is hidden during the first 100 ticks of the drop-in and after the first 100 of the pick-up.
 
 ### Heads-up display

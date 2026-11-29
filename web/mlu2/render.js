@@ -829,6 +829,15 @@ function drawDigger(d, v, dg) {
     if (v.mode === 4) hy += v.time % 2 === 0 ? -1 : 1;
     else hx += v.time % 2 === 0 ? -1 : 1;
   }
+  if (v.flame && v.mode !== 3 && v.mode !== 5 && v.echarger > 0) {
+    // Fix: the Lightning Charger's antenna shows while gliding too, where it also charges. The
+    // original drew it only while flying or falling (see docs/mlu2/fixes.md, "The Lightning
+    // Charger failed while gliding"). It sits on the hull as it does in flight.
+    const ax = v.right_side ? x + 28 + hx : x + 17 + hx;
+    const ay = (v.right_side ? y - 64 : y - 63) + hy;
+    d.img(v.antenna, ax, ay);
+    if (dg.bolton) d.img(v.bolt, ax - 3, ay + 5);
+  }
   if (v.right_side) {
     d.img(v.hull_r, x + 12 + hx + v.hlx, y - 33 + hy + v.hly);
     if (v.flame) d.img(v.flame_r, x - 26, y - 33);
