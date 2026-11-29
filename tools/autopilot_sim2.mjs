@@ -118,6 +118,7 @@ for (let g = 0; g < games; g++) {
     + `trips ${ap.stats.trips}`);
   if (games === 1) for (const e of r.events) console.log(`    ${e}`);
   for (const e of r.losses) console.log(`    lost ${e}`);
+  if (ap.lastDiag) console.log(`    last empty trip: ${JSON.stringify(ap.lastDiag)}`);
   if (args.trips) {
     const log = ap.stats.tripLog ?? [];
     const by = {};
