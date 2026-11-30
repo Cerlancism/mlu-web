@@ -182,8 +182,8 @@ const E = 0; const F = 1; const C = 2; const R = 3; const H = 4; const B = 5; co
 const UPGRADE_PLAN = [
   [E, 2], [F, 2], [X, 2], [H, 2], [B, 2], [C, 2], [D, 2], [R, 2], [E, 3], [F, 3], [X, 3], [H, 3],
   [C, 3], [R, 3], [B, 3], [H, 4], [D, 3], [E, 4], [F, 4], [H, 5], [C, 4], [R, 4], [X, 4], [B, 4],
-  [E, 5], [C, 5],
-  [F, 5], [H, 6], [B, 5], [D, 4], [R, 5], [E, 6], [C, 6], [R, 6], [D, 5], [F, 6], [H, 7], [E, 7],
+  [D, 4], [E, 5], [C, 5],
+  [F, 5], [H, 6], [B, 5], [R, 5], [E, 6], [C, 6], [R, 6], [D, 5], [F, 6], [H, 7], [E, 7],
   [C, 7], [R, 7], [B, 6],
 ];
 
@@ -1359,7 +1359,7 @@ class Autopilot {
     }
     if (goal && !goal.test && best < 0) best = far;
     if (wanted) this.missionReach = wanted;
-    return { dist, prev, how, hb, best, bestScore, bestName: this.tileName(bestName) };
+    return { dist, energy, prev, how, hb, best, bestScore, bestName: this.tileName(bestName) };
   }
 
   tileName(v) {
@@ -1730,10 +1730,13 @@ class Autopilot {
     const byTel2 = Math.max(0, 2 - s.tel2) * GADGETPRICE[1];
     const bySurface = Math.max(0, 3 - s.tel1) * GADGETPRICE[0] + Math.max(0, 1 - s.tel2) * GADGETPRICE[1];
     const out2 = tunnel && byTel2 <= bySurface;
+    // With the rest of the tunnel short enough to dig in one safe spell, out by Teleporter 2 and
+    // on into the second base, with no way home needed.
+    const last = tunnel && this.lastLeg(s);
     return [
       [15, 'the Jet Glider', s.jet, 1],
-      [0, 'Teleporter 1', s.tel1, out2 ? 0 : 3],
-      [1, 'Teleporter 2', s.tel2, out2 ? 2 : 1],
+      [0, 'Teleporter 1', s.tel1, out2 || last ? 0 : 3],
+      [1, 'Teleporter 2', s.tel2, last ? 1 : out2 ? 2 : 1],
       [5, 'Hull Repair', s.hullfix, 1],
     ].map(([row, name, have, want]) => ({ row, name, have, want, price: GADGETPRICE[row] }));
   }
@@ -1780,6 +1783,23 @@ class Autopilot {
   }
 
   /**
+   * Whether the rest of the tunnel can be dug in one safe spell there, at 55 ticks a column
+   * with 1,500 ticks to spare: the last leg then needs no way home.
+   */
+  lastLeg(s) {
+    const land = this.tunnelLanding(s);
+    if (!land) return false;
+    const day = Math.floor(s.time / (DAY_MIN * TICKS_PER_MIN));
+    if (this.legDay !== day || this.legX !== land.x) {
+      this.legDay = day;
+      this.legX = land.x;
+      this.expDepart(s);
+      this.legFits = (EXP.out - land.x) * 55 + 1500 <= this.expSpell * TICKS_PER_MIN;
+    }
+    return this.legFits;
+  }
+
+  /**
    * The departure time for the expedition: the base's surface safe as it leaves, the way out
    * safe for 15 minutes when it goes by the surface, then the longest safe spell in the tunnel.
    */
@@ -1813,6 +1833,7 @@ class Autopilot {
         best = m;
       }
     }
+    this.expSpell = bestLen;
     return best;
   }
 
@@ -1836,7 +1857,7 @@ class Autopilot {
     // On the surface, near the first base: out by Teleporter 2 to the tunnel, or the hops.
     if (ix < 600) {
       const land = this.tunnelLanding(s);
-      if (land && s.tel2 >= 2) {
+      if (land && (s.tel2 >= 2 || (s.tel2 >= 1 && this.lastLeg(s)))) {
         this.status = 'Expedition: Teleporter 2 to the tunnel';
         e.hover = false;
         // Two trips out that get no further: given up for a while.
@@ -2178,6 +2199,7 @@ class Autopilot {
         this.tap(s, K.SPACE);
         this.game.saved = true;
         this.game.savedWorth = this.worthNow(s);
+        this.game.savedDay = s.days;
         this.stats.saves++;
         this.status = 'Saving the game';
         v.step = 'leave';
@@ -2271,7 +2293,10 @@ class Autopilot {
     // spell starts earlier in the morning and ends later in the evening, and the deep rows open
     // sooner; each draws 0.005 energy a tick below −10 degrees.
     const heaters = s.fueltank >= 5 ? (s.biox >= 5 ? 2 : 1) : 0;
-    if (s.heater < heaters && spare >= GADGETPRICE[17]) {
+    // Once the expedition's upgrades are in, the money is saved for its kit instead.
+    this.expForgot(s);
+    const saving = s.baseidx === 0 && s.baseok[1] && !this.exp?.done && this.expTiersMet(s);
+    if (s.heater < heaters && spare >= GADGETPRICE[17] && !saving) {
       return { tab: 3, row: 17, name: 'a Heating Unit', price: GADGETPRICE[17] };
     }
     // Three sticks of dynamite, once the radiator lets a trip wait deep through midday: the way
@@ -2280,17 +2305,15 @@ class Autopilot {
       return { tab: 3, row: 2, name: 'dynamite', price: GADGETPRICE[2] };
     }
     // Before the expedition to the second base, only the upgrades it needs; once they are in,
-    // the money goes to its kit.
-    this.expForgot(s);
+    // the money goes to its kit, apart from the 1,000 L tank and the 600-hit hull, since
+    // lightning (70) and earthquake rocks (80) come three or four at a time.
     const exp = s.baseidx === 0 && s.baseok[1] && !this.exp?.done;
     for (const [col, tier] of UPGRADE_PLAN) {
       if (s.upgrades[col][tier - 1] || s[TIER[col]] >= tier) continue;
-      if (exp && this.expTiersMet(s) && !(col === F && tier <= 5) && !(col === X && tier <= 4)
-          && !(col === B && tier <= 5) && !(col === H && tier <= 6)) continue;
-      // Meanwhile the shielding, which lets the trips take radioactive minerals, the cargo bay
+      if (exp && this.expTiersMet(s) && !(col === F && tier <= 5) && !(col === H && tier <= 6)) continue;
+      // Until then the shielding, which lets the trips take radioactive minerals, the cargo bay
       // up to tier 4 and the 1,000 L fuel tank, which doubles what a trip can dig, stay on the
-      // list too, and the 600-hit hull, since lightning (70) and earthquake rocks (80) come
-      // three or four at a time.
+      // list too.
       if (exp && EXP_TIERS[TIER[col]] === undefined && !(col === B && tier <= 5) && !(col === C && tier <= 4)
           && !(col === X && tier <= 4)) continue;
       if (exp && EXP_TIERS[TIER[col]] !== undefined && tier > EXP_TIERS[TIER[col]] && !(col === F && tier <= 5)
@@ -2310,6 +2333,10 @@ class Autopilot {
     for (let col = 0; col < 8; col++) {
       for (let t = 1; t < 7; t++) if (s.upgrades[col][t]) w += getUpgradePrice(7 * col + t);
     }
+    // The gadgets too: the expedition's kit alone is worth $180,000.
+    w += s.tel1 * GADGETPRICE[0] + s.tel2 * GADGETPRICE[1] + s.dyn * GADGETPRICE[2] + s.hullfix * GADGETPRICE[5]
+      + s.drillfix * GADGETPRICE[6] + (s.coalb === 1 ? GADGETPRICE[10] : 0) + (s.petrolr === 1 ? GADGETPRICE[11] : 0)
+      + (s.jet === 1 ? GADGETPRICE[15] : 0) + s.heater * GADGETPRICE[17] + (s.echarger ? GADGETPRICE[19] : 0);
     return w;
   }
 
@@ -2318,11 +2345,18 @@ class Autopilot {
    * this base at the last departure time chosen, which may have been chosen at another base.
    */
   loadSafe(s) {
+    // For the 10 minutes from the departure time the surface beside the base stays within the
+    // limits, 2 degrees inside them: the departure is chosen at a safe spell's start, often just
+    // above the frost limit, where no frost builds and the morning only warms.
     const x = BASEX[s.baseidx] + 3;
-    const m = s.xhours * 60 + s.xminutes;
-    const t = tempAt(Math.floor(m / 60) + (m % 60) / 60, x, 4);
+    const m0 = s.xhours * 60 + s.xminutes;
     const lim = this.limits(s);
-    return t <= lim.hi - 20 && t >= lim.loTransit + 20 && !molten(x, m) && !molten(x, m + 10);
+    for (let m = m0; m <= m0 + 10; m++) {
+      const mm = m % DAY_MIN;
+      const t = tempAt(Math.floor(mm / 60) + (mm % 60) / 60, x, 4);
+      if (t > lim.hi - 2 || t < lim.loTransit + 2 || molten(x, mm)) return false;
+    }
+    return true;
   }
 
   /** Whether to spend a save now: once the game is worth a fair share more than at the last save. */
@@ -2335,8 +2369,13 @@ class Autopilot {
     const gain = this.worthNow(s) - last;
     const reserve = 5;
     if (s.saves <= reserve) return gain > 4 * Math.max(5000, last);
-    // Plenty of saves: every $15,000 gained, at most a quarter of the worth.
-    if (s.saves > 15) return gain > Math.max(1500, Math.min(15000, 0.25 * last));
+    // Plenty of saves: every $15,000 gained, at most a quarter of the worth, and after 8 days
+    // without a save so long as the game is worth no less than nine tenths of then, since a loss
+    // goes back to the last save and every day since is lost.
+    if (s.saves > 15) {
+      return gain > Math.max(1500, Math.min(15000, 0.25 * last))
+        || (s.days - (this.game.savedDay ?? 0) >= 8 && gain > -0.1 * last);
+    }
     return gain > Math.max(1500, 0.25 * last);
   }
 
