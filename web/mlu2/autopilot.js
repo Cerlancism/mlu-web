@@ -181,9 +181,9 @@ const E = 0; const F = 1; const C = 2; const R = 3; const H = 4; const B = 5; co
 /** Upgrades in the order they are bought, as [column, tier 1 to 7]. */
 const UPGRADE_PLAN = [
   [E, 2], [F, 2], [X, 2], [H, 2], [B, 2], [C, 2], [D, 2], [R, 2], [E, 3], [F, 3], [X, 3], [H, 3],
-  [C, 3], [R, 3], [B, 3], [H, 4], [D, 3], [E, 4], [F, 4], [C, 4], [R, 4], [X, 4], [B, 4], [H, 5],
+  [C, 3], [R, 3], [B, 3], [H, 4], [D, 3], [E, 4], [F, 4], [H, 5], [C, 4], [R, 4], [X, 4], [B, 4],
   [E, 5], [C, 5],
-  [F, 5], [B, 5], [D, 4], [R, 5], [H, 6], [E, 6], [C, 6], [R, 6], [D, 5], [F, 6], [H, 7], [E, 7],
+  [F, 5], [H, 6], [B, 5], [D, 4], [R, 5], [E, 6], [C, 6], [R, 6], [D, 5], [F, 6], [H, 7], [E, 7],
   [C, 7], [R, 7], [B, 6],
 ];
 
@@ -1037,7 +1037,23 @@ class Autopilot {
       const ticks = gap / s.rockyspd[i];
       if (!threat || ticks < threat.ticks) threat = { d, ticks };
     }
-    if (!threat) return false;
+    if (!threat) {
+      // Just out of a rock's way: the pod holds still while a rock above could still come down
+      // within a tile of it, rather than move back under it.
+      if (this.dodging) {
+        for (let i = 0; i < s.rockexists.length; i++) {
+          if (!s.rockexists[i]) continue;
+          const d = s.rockx[i] - s.digx;
+          if (d > -55 && d < 130 && s.digy - 50 - s.rocky[i] >= 0) {
+            this.keys(s);
+            this.status = 'Dodging a falling rock';
+            this.path = null;
+            return true;
+          }
+        }
+      }
+      return false;
+    }
     const m = s.map;
     const x = s.iposx;
     const y = s.iposy;
@@ -1475,6 +1491,14 @@ class Autopilot {
       this.wait = 60;
       return;
     }
+    // An earthquake dropping rocks: no dig is started, since a pod digging cannot dodge.
+    if ((next.how === DIG_DOWN || next.how === DIG_SIDE) && s.earthq && s.rockfall && s.eqtimr < 150
+        && !isOpen(m[next.x][next.y])) {
+      this.keys(s);
+      this.status = 'Waiting out an earthquake';
+      this.stats.quakeWaits = (this.stats.quakeWaits ?? 0) + 1;
+      return;
+    }
     switch (next.how) {
       case UP: this.flyUp(s, next); break;
       case BLAST:
@@ -1543,19 +1567,11 @@ class Autopilot {
    * ground: the pod faces that way and switches the glider on. Returns true if it did.
    */
   glideStart(s) {
-    if (!this.canGlide(s) || s.rain && !s.echarger) return false;
-    const P = this.path;
-    const dir = Math.sign(P[this.at].x - s.iposx);
-    if (!dir) return false;
-    let k = this.at;
-    while (k + 1 < P.length && P[k + 1].how === DRIVE && P[k + 1].y === 4
-      && P[k + 1].x - P[k].x === dir) k++;
-    if (k - this.at + 1 < GLIDE_RUN) return false;
-    const m = s.map;
-    for (let i = this.at; i <= k; i++) {
-      const xx = P[i].x;
-      if (m[xx][4] !== SPACE || isOpen(m[xx][5]) || s.mapmode[xx][5] === MAGMA) return false;
-    }
+    // In rain too: lightning strikes a pod on the surface rows gliding or not, and the glide
+    // spends half the time there.
+    const k = this.glideRun(s);
+    if (k < 0) return false;
+    const dir = Math.sign(this.path[this.at].x - s.iposx);
     this.keys(s);
     if ((dir > 0) !== s.right_side) {
       this.tap(s, dir > 0 ? K.RIGHT : K.LEFT);
@@ -1564,6 +1580,24 @@ class Autopilot {
     this.tap(s, K.SHIFT);
     if (s.flame) this.glideEnd = k;
     return true;
+  }
+
+  /** The end of a glide run starting at the route's next step, or -1 if there is none. */
+  glideRun(s) {
+    if (!this.canGlide(s)) return -1;
+    const P = this.path;
+    const dir = Math.sign(P[this.at].x - s.iposx);
+    if (!dir) return -1;
+    let k = this.at;
+    while (k + 1 < P.length && P[k + 1].how === DRIVE && P[k + 1].y === 4
+      && P[k + 1].x - P[k].x === dir) k++;
+    if (k - this.at + 1 < GLIDE_RUN) return -1;
+    const m = s.map;
+    for (let i = this.at; i <= k; i++) {
+      const xx = P[i].x;
+      if (m[xx][4] !== SPACE || isOpen(m[xx][5]) || s.mapmode[xx][5] === MAGMA) return -1;
+    }
+    return k;
   }
 
   /** While gliding: the glider goes off a column or so before the run's end. */
@@ -1610,8 +1644,12 @@ class Autopilot {
     if (s.flame) this.tap(s, K.SHIFT);
     const m = s.map;
     const air = isOpen(m[s.iposx][s.fposy + 1]);
-    // In rain with the Lightning Charger, the pod keeps in the air on the surface rows.
-    const up = (air && s.posy > t.y + 0.1) || (s.rain && s.echarger && t.y <= 4 && s.posy > t.y - 0.4);
+    // In rain with the Lightning Charger, the pod keeps in the air on the surface rows, but
+    // lands for a glide run ahead, since the glider takes the charge too and is twice as fast,
+    // and near the base's door, which it enters only on the ground.
+    const hop = s.rain && s.echarger && t.y <= 4 && Math.abs(s.iposx - BASEX[s.baseidx]) > 3
+      && this.glideRun(s) < 0;
+    const up = (air && s.posy > t.y + 0.1) || (hop && s.posy > t.y - 0.4);
     const dx = t.x - s.posx;
     const dir = Math.abs(dx) > 0.06 ? Math.sign(dx) : 0;
     this.keys(s, { up, left: dir < 0, right: dir > 0 });
@@ -2079,14 +2117,21 @@ class Autopilot {
       v.step = 'leave';
     }
     switch (v.step) {
-      case 'update':
+      case 'update': {
+        // Sell, refuel, then the drill before the hull, a row at a time: with too little money
+        // for everything, Update All would spend it on the hull first and leave a worn drill
+        // that can dig nothing, and the trips would stall for good.
         if (this.toTab(s, 1)) return;
-        if (this.toRow(s, 0)) return;
+        const rows = [2, 3, 4, 5];
+        v.rep = v.rep ?? 0;
+        if (this.toRow(s, rows[v.rep])) return;
         this.tap(s, K.SPACE);
+        if (++v.rep < rows.length) return;
         if (this.trip) this.recordTrip(s);
         v.step = 'buy';
         this.status = 'Selling and repairing';
         return;
+      }
       case 'buy': {
         const want = this.nextBuy(s) ?? this.expKit(s);
         if (!want) {
@@ -2112,10 +2157,14 @@ class Autopilot {
         this.emptyTrips = 0;
         return;
       }
-      case 'refuel':
+      case 'refuel': {
+        // The same again after buying: the fuel, the drill, then the hull.
         if (this.toTab(s, 1)) return;
-        if (this.toRow(s, 0)) return;
+        const rows = [3, 4, 5];
+        v.fix = v.fix ?? 0;
+        if (this.toRow(s, rows[v.fix])) return;
         this.tap(s, K.SPACE);
+        if (++v.fix < rows.length) return;
         if (this.exp?.wantSave && (this.exp.active || this.exp.done) && this.loadSafe(s)) {
           this.exp.wantSave = false;
           v.step = s.saves > 0 && s.saveok ? 'save' : 'leave';
@@ -2123,6 +2172,7 @@ class Autopilot {
         }
         v.step = this.shouldSave(s) ? 'save' : 'leave';
         return;
+      }
       case 'save':
         if (this.toRow(s, 1)) return;
         this.tap(s, K.SPACE);
@@ -2236,13 +2286,15 @@ class Autopilot {
     for (const [col, tier] of UPGRADE_PLAN) {
       if (s.upgrades[col][tier - 1] || s[TIER[col]] >= tier) continue;
       if (exp && this.expTiersMet(s) && !(col === F && tier <= 5) && !(col === X && tier <= 4)
-          && !(col === B && tier <= 5)) continue;
+          && !(col === B && tier <= 5) && !(col === H && tier <= 6)) continue;
       // Meanwhile the shielding, which lets the trips take radioactive minerals, the cargo bay
       // up to tier 4 and the 1,000 L fuel tank, which doubles what a trip can dig, stay on the
-      // list too.
+      // list too, and the 600-hit hull, since lightning (70) and earthquake rocks (80) come
+      // three or four at a time.
       if (exp && EXP_TIERS[TIER[col]] === undefined && !(col === B && tier <= 5) && !(col === C && tier <= 4)
           && !(col === X && tier <= 4)) continue;
-      if (exp && EXP_TIERS[TIER[col]] !== undefined && tier > EXP_TIERS[TIER[col]] && !(col === F && tier <= 5)) continue;
+      if (exp && EXP_TIERS[TIER[col]] !== undefined && tier > EXP_TIERS[TIER[col]] && !(col === F && tier <= 5)
+          && !(col === H && tier <= 6)) continue;
       const price = getUpgradePrice(7 * col + tier - 1);
       if (price > spare) return null;
       return { tab: 2, col, row: tier - 1, name: `${TIER[col]} ${tier}`, price };
