@@ -1171,12 +1171,21 @@ class Autopilot {
   /** Whether the mission in hand, if any, can no longer be finished on this trip. */
   missionFails(s) {
     if (!s.is_mission || this.missionOff === s.mission || !this.missionReach) return false;
+    // A search that reached nothing at all, as while waiting for the ground to warm up, says
+    // nothing about the mission.
+    if (!(this.diag?.reached > 0)) return false;
     const m = s.mission;
+    let short = false;
     for (let i = 0; i < m.number; i++) {
       const q = m.quantity[i];
-      if (q > 0 && (this.missionReach.get(m.minarray[i]) ?? 0) < q) return true;
+      if (q > 0 && (this.missionReach.get(m.minarray[i]) ?? 0) < q) short = true;
     }
-    return false;
+    // Given up only after three plans in a row that find too few: one plan from a cramped spot,
+    // with the ground around too cold for now, finds less than the trip can reach.
+    if (this.missionShortFor !== m) this.missionShort = 0;
+    this.missionShortFor = m;
+    this.missionShort = short ? (this.missionShort ?? 0) + 1 : 0;
+    return this.missionShort >= 3;
   }
 
   /** Whether a mission that can still be finished is in hand. */
@@ -1295,7 +1304,7 @@ class Autopilot {
         if (d >= dist[vI]) continue;
         // Towards a goal, only the next 3,000 ticks are checked: the pod leaves by teleporter
         // when the spell ends, and goes on from there next time.
-        if ((!goal || d < 3000) && !this.safeAt(s, vx, vy, d, lim)) {
+        if ((!goal || goal.timed || d < 3000) && !this.safeAt(s, vx, vy, d, lim)) {
           // Not safe yet: the pod may wait where it is, while that stays safe, for up to 3,000
           // ticks until it is, as for deep rows warming up in the morning. It waits only where it
           // can stand still: on ground, which a fall or a hover in the air is not.
@@ -1656,9 +1665,18 @@ class Autopilot {
   /** Whether the pod and the money are ready for the expedition, from the first base. */
   expReady(s) {
     if (s.baseidx !== 0 || !s.baseok[1]) return false;
+    this.expForgot(s);
     if (this.exp && (this.exp.done || this.tickNo < (this.exp.restUntil ?? 0))) return false;
     for (const [k, tier] of Object.entries(EXP_TIERS)) if (s[k] < tier) return false;
     return true;
+  }
+
+  /**
+   * A game loaded from a save made before the second base was reached has not reached it: the
+   * expedition is to be made again.
+   */
+  expForgot(s) {
+    if (this.exp?.done && s.xmax < EXP.base2) this.exp = null;
   }
 
   /** Whether the upgrades the expedition needs are in. */
@@ -1692,10 +1710,10 @@ class Autopilot {
     let cost = 0;
     for (const n of needs) cost += Math.max(0, n.want - n.have) * n.price;
     if (!this.exp?.active) {
-      // The first leg tunnels about half way; the second needs two Teleporter 2s. Past column
-      // 1,000 the missions at this base ask for minerals not found near it, so it sets out only
-      // with the money for both legs.
-      if (s.money - cost < this.upkeep(s) + 2 * GADGETPRICE[1]) return null;
+      // The first leg tunnels about half way; the second needs Teleporter 2s again. Past
+      // column 1,000 the missions at this base ask for minerals not found near it, so it sets
+      // out only with the money for one Teleporter 2 more kept back as well.
+      if (s.money - cost < this.upkeep(s) + GADGETPRICE[1]) return null;
       this.exp = { active: true, wantSave: true, fails: 0, done: false, lostAt: this.stats.reloads };
     }
     for (const n of needs) {
@@ -1947,38 +1965,36 @@ class Autopilot {
       }
     }
     if (eve < 0) return false;
-    const m = s.map;
-    const stays = (yy, d0, d1) => {
-      for (let d = d0; d < d1; d += 300) if (!this.safeAt(s, x, yy, d, lim)) return false;
-      return this.safeAt(s, x, yy, d1, lim);
+    const stays = (tx, ty, d0, d1) => {
+      for (let d = d0; d < d1; d += 300) if (!this.safeAt(s, tx, ty, d, lim)) return false;
+      return this.safeAt(s, tx, ty, d1, lim);
     };
-    for (let wy = y + 1; wy < ROWS - 1; wy++) {
-      const v = m[x][wy];
-      if (!isOpen(v) && (v === 28 || v === 29 || v === 30 || v === 31 || v === 33 || (v >= 70 && v <= 74))) {
-        return false;
-      }
-      if (s.mapmode[x][wy] === MAGMA || this.isLava(x, wy)) return false;
-      const d = (wy - y) * 60;
-      if (!this.safeAt(s, x, wy, d)) return false;
-      const climb = (wy - 5) * TICKS[UP];
-      if (!stays(wy, d, eve + climb)) continue;
-      let ok = true;
-      for (let yy = wy - 1; yy >= 5 && ok; yy--) ok = this.safeAt(s, x, yy, eve + (wy - yy) * TICKS[UP], lim);
-      if (!ok) continue;
-      const need = (wy - y) * TICKS[DIG_DOWN] * digUse(0, wy) + this.waitEnergy(s, wy, d, eve)
-        + climb * flyUse(s) + 150;
-      if (s.fuel + s.battery < 1.2 * need) return false;
-      const path = [{ x, y, how: 0 }];
-      for (let k = y + 1; k <= wy; k++) path.push({ x, y: k, how: isOpen(m[x][k]) ? FALL : DIG_DOWN });
-      this.path = path;
-      this.at = 1;
-      this.home = null;
-      this.exp.deepWait = { until: s.time + eve, row: wy, x, climbing: false };
-      this.stats.deepWaits = (this.stats.deepWaits ?? 0) + 1;
-      this.status = `Expedition: down to row ${wy} to wait out the heat`;
+    // The rows above, climbed back in the evening, each safe as the pod passes it.
+    const climbOk = (tx, ty) => {
+      for (let yy = ty - 1; yy >= 5; yy--) if (!this.safeAt(s, tx, yy, eve + (ty - yy) * TICKS[UP], lim)) return false;
       return true;
-    }
-    return false;
+    };
+    // The nearest tile below the tunnel, by a route timed tile by tile, where the pod can stand
+    // and wait until the evening and climb back: the route dug is the way back up.
+    const test = (tx, ty, d) => ty > y + 2 && !isOpen(s.map[tx][ty + 1] ?? 0)
+      && stays(tx, ty, d, eve + (ty - 5) * TICKS[UP] + 300) && climbOk(tx, ty);
+    const n = this.win.w * ROWS;
+    const none = { dist: new Float64Array(n), energy: new Float64Array(n) };
+    const fwd = this.search(s, x, y, none, 8000, { test, timed: true }, lim);
+    if (fwd.best < 0 || fwd.best === this.idx(x, y)) return false;
+    const bx = (fwd.best % this.win.w) + this.win.x0;
+    const by = Math.floor(fwd.best / this.win.w);
+    const du = fwd.dist[fwd.best];
+    const need = fwd.energy[fwd.best] + this.waitEnergy(s, by, du, eve)
+      + (by - 5 + Math.abs(bx - x)) * TICKS[UP] * flyUse(s) + 150;
+    if (s.fuel + s.battery < 1.2 * need) return false;
+    this.path = this.route(fwd, fwd.best);
+    this.at = 1;
+    this.home = null;
+    this.exp.deepWait = { until: s.time + eve, row: by, x: bx, climbing: false, back: this.path.slice() };
+    this.stats.deepWaits = (this.stats.deepWaits ?? 0) + 1;
+    this.status = `Expedition: down to ${this.where(bx, by)} to wait out the heat`;
+    return true;
   }
 
   /** The wait deep below the tunnel: down, wait, and back up to it. Returns true while busy. */
@@ -1989,7 +2005,7 @@ class Autopilot {
       return true;
     }
     // Short of its row, the route dropped: down again, once.
-    if (!w.climbing && s.iposy < w.row && s.iposx === w.x && !w.retried) {
+    if (!w.climbing && s.iposy < w.row && s.iposx === w.x && !w.retried && w.straight) {
       w.retried = true;
       if (this.digDown(s, w.row, 'Expedition: down to wait out the heat')) return true;
     }
@@ -2009,8 +2025,13 @@ class Autopilot {
     }
     if (!w.climbing && s.iposy > 5) {
       w.climbing = true;
+      // Back the way it came: up where it dug down, sideways where it dug sideways.
       const path = [{ x: s.iposx, y: s.iposy, how: 0 }];
-      for (let k = s.iposy - 1; k >= 5; k--) path.push({ x: s.iposx, y: k, how: UP });
+      for (let k = w.back.length - 2; k >= 0; k--) {
+        const p = w.back[k];
+        const q = path[path.length - 1];
+        path.push({ x: p.x, y: p.y, how: p.y < q.y ? UP : p.y > q.y ? FALL : isOpen(s.map[p.x][p.y + 1] ?? 0) ? AIR : DRIVE });
+      }
       this.path = path;
       this.at = 1;
       this.status = 'Expedition: back up to the tunnel';
@@ -2210,6 +2231,7 @@ class Autopilot {
     }
     // Before the expedition to the second base, only the upgrades it needs; once they are in,
     // the money goes to its kit.
+    this.expForgot(s);
     const exp = s.baseidx === 0 && s.baseok[1] && !this.exp?.done;
     for (const [col, tier] of UPGRADE_PLAN) {
       if (s.upgrades[col][tier - 1] || s[TIER[col]] >= tier) continue;
