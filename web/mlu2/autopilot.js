@@ -2306,18 +2306,21 @@ class Autopilot {
     }
     // Before the expedition to the second base, only the upgrades it needs; once they are in,
     // the money goes to its kit, apart from the 1,000 L tank and the 600-hit hull, since
-    // lightning (70) and earthquake rocks (80) come three or four at a time.
+    // lightning (70) and earthquake rocks (80) come three or four at a time, and the 500 F
+    // radiator: the ground near the first base is mined out by then, and the hotter rows it
+    // opens keep the trips paying while the money for the kit comes in.
     const exp = s.baseidx === 0 && s.baseok[1] && !this.exp?.done;
     for (const [col, tier] of UPGRADE_PLAN) {
       if (s.upgrades[col][tier - 1] || s[TIER[col]] >= tier) continue;
-      if (exp && this.expTiersMet(s) && !(col === F && tier <= 5) && !(col === H && tier <= 6)) continue;
+      if (exp && this.expTiersMet(s) && !(col === F && tier <= 5) && !(col === H && tier <= 6)
+          && !(col === R && tier <= 5)) continue;
       // Until then the shielding, which lets the trips take radioactive minerals, the cargo bay
       // up to tier 4 and the 1,000 L fuel tank, which doubles what a trip can dig, stay on the
       // list too.
       if (exp && EXP_TIERS[TIER[col]] === undefined && !(col === B && tier <= 5) && !(col === C && tier <= 4)
           && !(col === X && tier <= 4)) continue;
       if (exp && EXP_TIERS[TIER[col]] !== undefined && tier > EXP_TIERS[TIER[col]] && !(col === F && tier <= 5)
-          && !(col === H && tier <= 6)) continue;
+          && !(col === H && tier <= 6) && !(col === R && tier <= 5)) continue;
       const price = getUpgradePrice(7 * col + tier - 1);
       if (price > spare) return null;
       return { tab: 2, col, row: tier - 1, name: `${TIER[col]} ${tier}`, price };
