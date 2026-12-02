@@ -30,22 +30,21 @@ Before working on a port, read its specification: [docs/mlu1/specifications.md](
 
 ## Commands
 
-Run everything from the repository root. Python is MSYS2's and is not on Git Bash's `PATH`, so call it as `/d/dev/msys64/clangarm64/bin/python3 -I`.
+Run everything from the repository root. The tools need Python 3 and Node.js.
 
-- **Serve the web port:** `python3 -I tools/serve.py [port]` (port 8000 by default). Then open:
+- **Serve the web port:** `python3 tools/serve.py [port]` (port 8000 by default). Then open:
   - `http://localhost:8000/mlu-web/web/`, the landing page;
   - `http://localhost:8000/mlu-web/web/mlu1/`, the MLU 1 launcher;
   - `http://localhost:8000/mlu-web/web/mlu1/play.html`, the MLU 1 game;
   - the same under `mlu2/` for MLU 2.
-- **Remake the site icons:** `python3 -I tools/make_icons.py` builds them from the games' sprites.
+- **Remake the site icons:** `python3 tools/make_icons.py` builds them from the games' sprites.
   - It writes `favicon.ico` and `apple-touch-icon.png` in `web/`, `web/mlu1/` and `web/mlu2/`.
   - It writes the app icons `icon-192.png`, `icon-512.png`, `icon-maskable-192.png` and `icon-maskable-512.png` in `web/`.
-- **Remake the link-preview images:** `python3 -I tools/make_og_images.py` writes `og-image.jpg` (1200×630) in `web/`, `web/mlu1/` and `web/mlu2/`. They are made from the start pages, title bands and sprites. The pages' `og:image` and `og:url` tags give the published site's full addresses, because link previews need absolute URLs.
+- **Remake the link-preview images:** `python3 tools/make_og_images.py` writes `og-image.jpg` (1200×630) in `web/`, `web/mlu1/` and `web/mlu2/`. They are made from the start pages, title bands and sprites. The pages' `og:image` and `og:url` tags give the published site's full addresses, because link previews need absolute URLs.
 - **Test the MLU 1 autopilot:** `node tools/autopilot_sim.mjs --seed 1 --games 3 --ticks 5000000` plays whole games with the autopilot in Node, without a browser.
   - The random numbers are seeded, so a game can be replayed.
   - It prints progress, then how each game ended, with its time, deepest row, money, score, upgrade tiers and the holes dug in the surface besides the main shaft.
   - It runs the game modules themselves, through `web/mlu1/game.js`, so keep those free of page code.
-  - Node is at `/c/Program Files/nodejs/node`.
 - **Test the MLU 2 autopilot:** `node tools/autopilot_sim2.mjs --seed 1 --ticks 2000000 --trips 5` plays a game of MLU 2 with the autopilot in Node.
   - Saves are kept in memory, so after a loss the autopilot loads its last save as it would in the browser.
   - It prints progress and the autopilot's counters, then how the game ended, with the furthest column, money, tiers, losses by cause, reloads and saves, each loss's state, and, with `--trips n`, a summary of the trips by why they ended and the last n trips.
@@ -92,11 +91,11 @@ Run everything from the repository root. Python is MSYS2's and is not on Git Bas
 - **Assets:** asset file names are case-sensitive in URLs, so URLs must match them exactly.
   - Several MLU 1 names end in `.PNG`, and one contains a space (`dark matter.png`).
   - Several MLU 2 names end in `.JPG`.
-  - `.gitattributes` keeps the images, the controls card and the icons `-text`, so that the global `core.autocrlf=true` cannot alter their bytes. Keep it.
+  - `.gitattributes` keeps the images, the controls card and the icons `-text`, so that Git's line-ending conversion (`core.autocrlf`) cannot alter their bytes. Keep it.
 
 ## Testing in a browser
 
-- **Setup:** start `serve.py`, then drive the page with `playwright-cli`, attached to the operator's Edge as described in the workspace `CLAUDE.md` (`/d/dev/CLAUDE.md`).
+- **Setup:** start `serve.py`, then drive the page with a browser automation tool such as `playwright-cli`.
 - **window.mlu:** the game page exposes `window.mlu` for tests.
   - `mlu.state` is the game state.
   - `mlu.clock` is the clock.
