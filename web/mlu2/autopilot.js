@@ -132,8 +132,9 @@ const AIR = 4;
 const DIG_DOWN = 5;
 const DIG_SIDE = 6;
 const BLAST = 7;     // blast open the tile above with dynamite, then fly up into it
-const HOW_NAME = ['', 'up', 'fall', 'drive', 'air', 'dig down', 'dig side', 'blast'];
-const TICKS = [0, 16, 7, 11, 18, 52, 52, 60];
+const BLAST_TNT = 8; // blast open marble above with TNT, then fly up into it
+const HOW_NAME = ['', 'up', 'fall', 'drive', 'air', 'dig down', 'dig side', 'blast', 'tnt'];
+const TICKS = [0, 16, 7, 11, 18, 52, 52, 60, 80];
 
 /** What the autopilot counts a save as worth, for a mission's chance of one. */
 const SAVE_WORTH = 20000;
@@ -222,6 +223,7 @@ class Autopilot {
     // Departure minutes whose trip found nothing to dig, until the next purchase.
     this.badDepart = new Map();
     this.moveOut = { how: 0, ticks: 0, real: 0, e: 0 };
+    this.bufs = {};
     this.stats = { deaths: {}, reloads: 0, saves: 0, newGames: 0, trips: 0, plans: 0, offRoute: 0,
       digFail: 0, engine: 0, stuck: 0, done: 0 };
     this.reset();
@@ -242,6 +244,9 @@ class Autopilot {
     this.startStep = 0;
     this.lastPos = -1;
     this.still = 0;
+    this.beamHeld = false;
+    this.beamKey = 0;
+    this.charging = false;
   }
 
   setOn(s, on) {
@@ -445,6 +450,7 @@ class Autopilot {
     if (this.danger(s)) return;
     if (this.dodge(s)) return;
     this.dodging = false;
+    if (this.beam(s)) return;
     // Rain starting or stopping changes the best way, along the surface above all: planned again.
     if (s.rain !== this.lastRain) {
       this.lastRain = s.rain;
@@ -498,7 +504,104 @@ class Autopilot {
     if (s.mapmode[s.iposx][s.iposy] === MAGMA && !s.shieldx) return this.bail(s, 'magma');
     if (s.frostlevel >= 225 && s.temp < s.tempmin) return this.bail(s, 'freezing');
     if (s.temp >= s.tempmax - 4) return this.bail(s, 'overheating');
-    if (s.fuel + s.battery < 6) return this.bail(s, 'out of fuel');
+    if (s.fuel + s.battery < 15) return this.bail(s, 'out of fuel');
+    return false;
+  }
+
+  /**
+   * The tractor beam: standing, it pulls in a valuable neighbouring tile (or a Mega part) without
+   * drill wear, earthquakes, rockfall or opening the tile (safe beside magma), and with the Lava
+   * Energy Converter charges the battery from an adjacent lava rock. Returns true if it acted.
+   */
+  beam(s) {
+    if (this.beamHeld) {
+      this.hold(s, K.CTRL, false);
+      if (this.beamKey) this.hold(s, this.beamKey, false);
+      this.beamHeld = false;
+      this.beamKey = 0;
+      if (this.charging) return true;
+      // Replan if our path's next tile was the one we just pulled, or cargo is now full.
+      const next = this.path?.[this.at];
+      if (!next || (next.x === this.beamTarget?.x && next.y === this.beamTarget?.y)
+          || s.cargo >= s.cargomax - 5) {
+        this.path = null;
+      }
+      return true;
+    }
+    if (this.charging && s.tr) {
+      this.keys(s);
+      this.still = 0;
+      return true;
+    }
+    this.charging = false;
+    if (s.tractor !== 1 || s.tr || s.mode !== 1 || s.digtimr !== 0 || s.flame) return false;
+    const x = s.iposx;
+    const y = s.iposy;
+    const m = s.map;
+    if (y < 5 || isOpen(m[x][y + 1])) return false;
+    let homeE = 0;
+    if (this.home && this.win && x >= this.win.x0 && x <= this.win.x1) {
+      const h = this.home.dist[this.idx(x, y)];
+      if (h < Infinity) homeE = 1.35 * this.home.energy[this.idx(x, y)] + idleUse(s) * h;
+    }
+    // Infinite battery charging from an adjacent lava rock when the Lava Energy Converter is fitted.
+    if (s.converter && s.battery < s.batmax - 100 && s.fuel + s.battery >= 30
+        && s.temp < s.tempmax - 120) {
+      const dirs = [[1, 0, K.RIGHT], [-1, 0, K.LEFT], [0, 1, K.DOWN], [0, -1, K.UP]];
+      for (const [dx, dy, code] of dirs) {
+        const tx = x + dx;
+        const ty = y + dy;
+        if (tx < 0 || tx > 4999 || ty < 5 || ty >= ROWS || m[tx][ty] !== 31) continue;
+        this.keys(s);
+        this.hold(s, K.CTRL, true);
+        this.hold(s, code, true);
+        this.beamHeld = true;
+        this.beamKey = code;
+        this.charging = true;
+        this.still = 0;
+        this.status = 'Charging the battery from lava rock';
+        return true;
+      }
+    }
+    if (s.fuel + s.battery < 30 + homeE + 20) return false;
+    const goingHome = this.goal.startsWith('Going home');
+    const next = this.path?.[this.at];
+    const finalStep = next && this.at === this.path.length - 1;
+    const dirs = [[1, 0, K.RIGHT], [0, -1, K.UP], [-1, 0, K.LEFT], [0, 1, K.DOWN]];
+    for (const [dx, dy, code] of dirs) {
+      const tx = x + dx;
+      const ty = y + dy;
+      if (tx < 0 || tx > 4999 || ty < 5 || ty >= ROWS) continue;
+      const v = m[tx][ty];
+      if (!this.beamTileOk(s, tx, ty, v)) continue;
+      // On the way home, snatch only Mega parts.
+      if (goingHome && !(v >= 42 && v <= 46)) continue;
+      // Do not beam an intermediate tile we have to dig through anyway, unless it is a Mega part.
+      if (next && !finalStep && next.x === tx && next.y === ty && !(v >= 42 && v <= 46)) continue;
+      this.keys(s);
+      this.hold(s, K.CTRL, true);
+      this.hold(s, code, true);
+      this.beamHeld = true;
+      this.beamKey = code;
+      this.beamTarget = { x: tx, y: ty };
+      this.stats.beams = (this.stats.beams ?? 0) + 1;
+      this.status = `Tractor beam: ${this.tileName(v)} at ${this.where(tx, ty)}`;
+      return true;
+    }
+    return false;
+  }
+
+  /** Whether tile (x, y) of value v is worth pulling in with the tractor beam. */
+  beamTileOk(s, x, y, v) {
+    if (v >= 42 && v <= 46) return v !== 46 || s.fuelmax >= COOLING_TANK;
+    if ((v >= 1 && v <= 27) || v === 34) {
+      if (v === 27 && s.minerals[27] >= 1) return false;
+      const mw = this.missionWorth(s, v);
+      if (mw > 0) return s.rx + getRx(v) <= s.biomax || getWeight(v) + s.cargo > s.cargomax;
+      if (getWeight(v) + s.cargo > s.cargomax) return false;
+      if (s.rx + getRx(v) > s.biomax) return false;
+      return this.worth(s, v, x) >= 2000;
+    }
     return false;
   }
 
@@ -657,8 +760,16 @@ class Autopilot {
 
   /** Whether the pod may be at column x, row y dt ticks from now. */
   safeAt(s, x, y, dt, lim = this.limits(s)) {
-    const { m, hrs } = clockAt(s, dt);
-    const t = tempAt(hrs, x, y) + (this.hot && this.hot(x, y) ? 100 : 0);
+    const into = (s.time % TICKS_PER_MIN) + dt;
+    const min = s.hours * 60 + s.minutes + Math.floor(into / TICKS_PER_MIN);
+    const m = ((min % DAY_MIN) + DAY_MIN) % DAY_MIN;
+    const frac = (((s.time + dt) % TICKS_PER_MIN) + TICKS_PER_MIN) % TICKS_PER_MIN;
+    const hrs = ((m / 60) | 0) + (m % 60) / 60 + frac / 19000;
+    let t = tempAt(hrs, x, y);
+    if (this.hotMap && this.win) {
+      const i = x - this.win.x0;
+      if (i >= 0 && i < this.win.w && y >= 0 && y < ROWS && this.hotMap[y * this.win.w + i] === 1) t += 100;
+    }
     if (t > lim.hi || t < (y <= 5 && lim.loTransit !== undefined ? lim.loTransit : lim.lo)) return false;
     if (y >= 4 && y <= 6 && s.map[x][4] === SPACE && molten(x, m)) return false;
     return true;
@@ -678,6 +789,16 @@ class Autopilot {
 
   // ---- planning ----
 
+  /** Reuses a typed array of at least n entries to avoid per-plan allocations. */
+  buf(name, Ctor, n) {
+    let a = this.bufs[name];
+    if (!a || a.length < n) {
+      a = new Ctor(n);
+      this.bufs[name] = a;
+    }
+    return a;
+  }
+
   /**
    * Plans the next part of the trip: the best tile to dig for its worth against the time it
    * takes, if the trip can still reach it and get home in time, or else the way home.
@@ -686,8 +807,16 @@ class Autopilot {
     this.stats.plans++;
     // The window always takes in the base, for the way home.
     const bx = BASEX[s.baseidx];
-    const x0 = Math.max(0, Math.min(bx, s.iposx - REACH));
-    const x1 = Math.min(4999, Math.max(bx + 3, s.iposx + REACH));
+    // At the second base, cover all of columns 2,000 to 2,999 (where the Mega parts lie) without
+    // crossing column 3,000 during mining: past 3,000 meteors start and missions ask for dark
+    // matter and deep crystals that do not lie around this base.
+    const reach = s.baseidx === 1 ? 605 : REACH;
+    let x0 = Math.max(0, Math.min(bx, s.iposx - reach));
+    let x1 = Math.min(4999, Math.max(bx + 3, s.iposx + reach));
+    if (s.baseidx === 1) {
+      x0 = Math.min(x0, 2000);
+      x1 = Math.min(x1, 2999);
+    }
     this.win = { x0, x1, w: x1 - x0 + 1 };
     this.prepare(s);
     this.timeline(s);
@@ -762,8 +891,10 @@ class Autopilot {
     const m = s.map;
     const mm = s.mapmode;
     const n = w * ROWS;
-    const lava = new Uint8Array(n);
-    const flowing = new Uint8Array(n);
+    const lava = this.buf('lava', Uint8Array, n);
+    lava.fill(0, 0, n);
+    const flowing = this.buf('flowing', Uint8Array, n);
+    flowing.fill(0, 0, n);
     const stack = [];
     for (let y = 0; y < ROWS; y++) {
       for (let i = 0; i < w; i++) {
@@ -793,8 +924,26 @@ class Autopilot {
       }
     }
     this.lava = lava;
-    // The topmost marble below the surface in each column (the window, and 8 columns beyond).
-    const top = new Int16Array(w + 26).fill(999);
+    // Surface columns that belong to a consecutive glide-clear stretch of at least GLIDE_RUN
+    // columns: shorter stretches cannot use the glider, so routes must count them as drives.
+    const glidable = this.buf('glidable', Uint8Array, w);
+    glidable.fill(0, 0, w);
+    let run = 0;
+    for (let i = 0; i < w; i++) {
+      const x = x0 + i;
+      const ok = m[x][4] === SPACE && !isOpen(m[x][5]) && mm[x][5] !== MAGMA;
+      if (ok) run++;
+      else run = 0;
+      if (run === GLIDE_RUN) {
+        for (let k = i - GLIDE_RUN + 1; k <= i; k++) glidable[k] = 1;
+      } else if (run > GLIDE_RUN) {
+        glidable[i] = 1;
+      }
+    }
+    this.glidable = glidable;
+    // The topmost marble below the surface in each column (the window, and 13 columns beyond).
+    const top = this.buf('topMarble', Int16Array, w + 26);
+    top.fill(999, 0, w + 26);
     for (let i = -13; i < w + 13; i++) {
       const x = x0 + i;
       if (x < 0 || x > 4999) continue;
@@ -808,7 +957,8 @@ class Autopilot {
     this.topMarbleArr = top;
     // Flowing magma on screen heats the pod by 100 degrees: within 10 columns and 8 rows.
     // Worked out along the rows first, then down the columns.
-    const wide = new Uint8Array(n);
+    const wide = this.buf('wide', Uint8Array, n);
+    wide.fill(0, 0, n);
     for (let y = 0; y < ROWS; y++) {
       let last = -99;
       for (let i = 0; i < w; i++) {
@@ -821,7 +971,8 @@ class Autopilot {
         if (last - i <= 10) wide[y * w + i] = 1;
       }
     }
-    const near = new Uint8Array(n);
+    const near = this.buf('near', Uint8Array, n);
+    near.fill(0, 0, n);
     for (let i = 0; i < w; i++) {
       let last = -99;
       for (let y = 0; y < ROWS; y++) {
@@ -872,8 +1023,10 @@ class Autopilot {
     if (this.avoided(x, y)) return Infinity;
     if ((v === 29 || v === 30) && s.drill < 200) return Infinity;
     const room = this.headroom(s);
-    if (v === 28 && !s.gasb && room <= 22) return Infinity;
+    if (v === 28 && (!s.gasb || t > 200) && room <= 22) return Infinity;
     if (v === 31 && !s.converter && room <= 105) return Infinity;
+    // Carrying two pieces of dark matter can blow up the pod at any tick.
+    if (v === 27 && s.minerals[27] >= 1) return Infinity;
     if (s.mapmode[x][y] === MAGMA) return Infinity;
     // Every tile dug is collected: none whose radiation would pass the shielding's limit.
     if (v >= 1 && v <= 27 && getWeight(v) + s.cargo <= s.cargomax && s.rx + getRx(v) > s.biomax) {
@@ -905,7 +1058,7 @@ class Autopilot {
     let c = TICKS[down ? DIG_DOWN : DIG_SIDE];
     // The drill's repair, $3 a point: in the cold every tile wears it several times more.
     c += wear(v, y, t) * 3 * this.ticksPerDollar(s);
-    if (v === 28 && !s.gasb) c += 20 * 20 * this.ticksPerDollar(s);
+    if (v === 28 && (!s.gasb || t > 200)) c += 20 * 20 * this.ticksPerDollar(s);
     if (v === 31 && !s.converter) c += 100 * 20 * this.ticksPerDollar(s);
     return c;
   }
@@ -958,13 +1111,18 @@ class Autopilot {
     const support = !isOpen(m[ux][uy + 1]);
     if (vx === ux) {
       if (vy === uy - 1) {
-        // On the way home only: a closed tile above, such as a shaft the molten surface has
-        // filled in, is blasted open with dynamite.
-        if (!open && this.homeSearch && s.dyn > 0 && vy >= 5 && v !== 30 && v !== 33
-            && !(v >= 70 && v <= 74) && s.mapmode[vx][vy] !== MAGMA && !this.isLava(vx, vy - 1)) {
-          // A last resort: dear, so that the way home flies round rather than blasts through.
-          const c = TICKS[BLAST] + GADGETPRICE[2] * this.ticksPerDollar(s) + 3000;
-          return this.move(BLAST, c, TICKS[BLAST], TICKS[BLAST] * 0.0015);
+        // On the way home only: a closed tile above, such as a shaft the molten surface or an
+        // earthquake has filled in, is blasted open with dynamite (or TNT for marble).
+        if (!open && this.homeSearch && vy >= 5 && v !== 33 && !(v >= 70 && v <= 74)
+            && s.mapmode[vx][vy] !== MAGMA && !this.isLava(vx, vy - 1)) {
+          if (v !== 30 && s.dyn > 0) {
+            const c = TICKS[BLAST] + GADGETPRICE[2] * this.ticksPerDollar(s) + 3000;
+            return this.move(BLAST, c, TICKS[BLAST], TICKS[BLAST] * 0.0015);
+          }
+          if (v === 30 && s.tnt > 0 && this.tntSafe(s, ux, uy)) {
+            const c = TICKS[BLAST_TNT] + GADGETPRICE[3] * this.ticksPerDollar(s) + 5000;
+            return this.move(BLAST_TNT, c, TICKS[BLAST_TNT], TICKS[BLAST_TNT] * 0.0015);
+          }
         }
         if (!open || vy < 1) return null;
         return this.move(UP, TICKS[UP], TICKS[UP], TICKS[UP] * (flyUse(s) + extras(s, t)));
@@ -979,14 +1137,15 @@ class Autopilot {
     if (open) {
       const how = support ? DRIVE : AIR;
       const e = TICKS[how] * (driveUse(s, !support) + (support ? 0 : flyUse(s)) + extras(s, t));
-      // Along the surface row, over solid ground, the Jet Glider covers a column in about 5 ticks.
-      const glide = how === DRIVE && vy === 4 && this.canGlide(s) && v === SPACE && !isOpen(m[vx][5]);
+      // Along the surface row, over a glide-clear run of solid ground, the Jet Glider covers a
+      // column in about 5 ticks.
+      const glide = how === DRIVE && vy === 4 && this.canGlide(s) && this.glidable[vx - this.win.x0] === 1;
       // In rain the surface rows are struck by lightning and acid: planned through at four
       // times the cost, except in the air or gliding with the Lightning Charger, where
       // lightning charges the battery, and acid costs only by the time spent.
       const wet = s.rain && vy <= 4 && !(s.echarger && (how === AIR || glide));
       const ticks = glide ? GLIDE_TICKS : TICKS[how];
-      return this.move(how, wet ? 4 * ticks : ticks, ticks, glide ? ticks * glideUse(s) : e);
+      return this.move(how, wet ? 4 * ticks : ticks, ticks, glide ? ticks * (glideUse(s) + extras(s, t)) : e);
     }
     if (uy <= 4 || !support) return null;
     if (uy === 5 && this.nodig.has(vx)) return null;
@@ -1006,6 +1165,27 @@ class Autopilot {
     o.real = real;
     o.e = e;
     return o;
+  }
+
+  /** Whether setting off TNT at (x, y) is safe: no nuclear bombs, Mega parts, weapons, magma or base 1. */
+  tntSafe(s, x, y) {
+    if (x <= 5) return false;
+    const m = s.map;
+    const mm = s.mapmode;
+    for (let dx = -3; dx <= 3; dx++) {
+      const xx = x + dx;
+      if (xx < 0 || xx > 4999) continue;
+      for (let dy = -3; dy <= 2; dy++) {
+        const yy = y + dy;
+        if (yy < 5 || yy >= ROWS) continue;
+        if (mm[xx][yy] === MAGMA) return false;
+        if (Math.abs(dx) <= 2 && Math.abs(dy) <= 2) {
+          const v = m[xx][yy];
+          if ((v >= 51 && v <= 53) || (v >= 42 && v <= 46) || (v >= 56 && v <= 61)) return false;
+        }
+      }
+    }
+    return true;
   }
 
   /** Whether the pod has the Jet Glider and the engine can take its load, with a margin. */
@@ -1033,11 +1213,16 @@ class Autopilot {
     // The way home is chosen by its cost, which counts a stick of dynamite as extra time and
     // rain on the surface four times over, but dist is the ticks it takes: the waits and the
     // time left are reckoned from that.
-    const cost = new Float64Array(n).fill(Infinity);
-    const dist = new Float64Array(n).fill(Infinity);
-    const energy = new Float64Array(n);
-    const next = new Int32Array(n).fill(-1);
-    const how = new Int8Array(n);
+    const cost = this.buf('hCost', Float64Array, n);
+    cost.fill(Infinity, 0, n);
+    const dist = this.buf('hDist', Float64Array, n);
+    dist.fill(Infinity, 0, n);
+    const energy = this.buf('hEnergy', Float64Array, n);
+    energy.fill(0, 0, n);
+    const next = this.buf('hNext', Int32Array, n);
+    next.fill(-1, 0, n);
+    const how = this.buf('hHow', Int8Array, n);
+    how.fill(0, 0, n);
     const heap = new Heap(n + 16);
     const bx = BASEX[s.baseidx];
     if (bx < x0 || bx > x1) return { dist, energy, next, how };
@@ -1049,11 +1234,13 @@ class Autopilot {
     dist[door] = 0;
     heap.push(0, door);
     while (heap.n > 0) {
+      const popped = heap.key[0];
       const vI = heap.pop();
+      if (popped > cost[vI]) continue;
       const vi = vI % w;
       const vy = (vI - vi) / w;
       const vx = x0 + vi;
-      const dv = cost[vI];
+      const dv = popped;
       for (let k = 0; k < 4; k++) {
         const ux = k === 2 ? vx - 1 : k === 3 ? vx + 1 : vx;
         const uy = k === 0 ? vy + 1 : k === 1 ? vy - 1 : vy;
@@ -1240,8 +1427,9 @@ class Autopilot {
       }
     }
     const waitE = this.late ? this.waitEnergy(s, s.iposy, 0, this.late.leave - s.time) : 0;
+    const fuelPad = s.fuelmax >= 1000 ? 15 : 3;
     // Low on fuel: home, unless the surface would be unsafe on arrival, where going is worse.
-    if (s.fuel + s.battery < 1.3 * home.energy[here] + 3 + idleUse(s) * h + waitE
+    if (s.fuel + s.battery < 1.35 * home.energy[here] + fuelPad + idleUse(s) * h + waitE
         && this.climbSafe(s, s.iposy, h)) return 'low on fuel';
     // Frost on the way home: it grows every 100 ticks by a twentieth of the cold below the limit.
     const tNow = tempAt(clockAt(s, 0).hrs, s.iposx, s.iposy);
@@ -1261,6 +1449,8 @@ class Autopilot {
     if (v === 1 && s.coalb === 1 && s.processor && s.battery + 10 <= s.batmax) return 10 * ENERGY_WORTH;
     if (v === 2 && s.petrolr === 1 && s.processor && s.battery + 20 <= s.batmax) return 20 * ENERGY_WORTH;
     if (v >= 1 && v <= 27) {
+      // Carrying two pieces of dark matter can blow up the pod at any tick.
+      if (v === 27 && s.minerals[27] >= 1) return 0;
       // A piece the mission wants counts off even when it does not fit in the cargo bay.
       const mission = this.missionWorth(s, v);
       if (getWeight(v) + s.cargo > s.cargomax) return mission;
@@ -1363,14 +1553,20 @@ class Autopilot {
   search(s, px, py, home, left, goal = null, limits = null) {
     const { x0, w } = this.win;
     const n = w * ROWS;
-    const dist = new Float64Array(n).fill(Infinity);
-    const energy = new Float64Array(n);
-    const prev = new Int32Array(n).fill(-1);
-    const how = new Int8Array(n);
+    const dist = this.buf('sDist', Float64Array, n);
+    dist.fill(Infinity, 0, n);
+    const energy = this.buf('sEnergy', Float64Array, n);
+    energy.fill(0, 0, n);
+    const prev = this.buf('sPrev', Int32Array, n);
+    prev.fill(-1, 0, n);
+    const how = this.buf('sHow', Int8Array, n);
+    how.fill(0, 0, n);
     // The way home from each tile reached: the home field where it is open now, or back along
     // the route, whose tiles are open once dug, to a tile from which the home field leads home.
-    const hb = new Float64Array(n);
-    const hbe = new Float64Array(n);
+    const hb = this.buf('sHb', Float64Array, n);
+    hb.fill(0, 0, n);
+    const hbe = this.buf('sHbe', Float64Array, n);
+    hbe.fill(0, 0, n);
     const heap = new Heap(n + 16);
     const start = this.idx(px, py);
     dist[start] = 0;
@@ -1398,8 +1594,10 @@ class Autopilot {
     let far = -1;
     let farX = -1;
     while (heap.n > 0) {
+      const popped = heap.key[0];
       const uI = heap.pop();
-      const du = dist[uI];
+      if (popped > dist[uI]) continue;
+      const du = popped;
       const ui = uI % w;
       const uy = (uI - ui) / w;
       const ux = x0 + ui;
@@ -1421,7 +1619,8 @@ class Autopilot {
         const worth = this.worth(s, v, ux);
         if (worth > 0) {
           const h = hb[uI];
-          const eNeed = energy[uI] + 1.3 * hbe[uI] + idleUse(s) * (du + h) + 3;
+          const fuelPad = s.fuelmax >= 1000 ? 15 : 3;
+          const eNeed = energy[uI] + 1.35 * hbe[uI] + idleUse(s) * (du + h) + fuelPad;
           diag.reached++;
           if (h === Infinity) diag.noHome++;
           else if (eNeed >= budget) diag.energy++;
@@ -1436,8 +1635,31 @@ class Autopilot {
             }
           }
         }
-        // A dug tile is open from then on, but the search goes on through it only for
-        // plain earth and minerals.
+      }
+      // With the Tractor Beam: standing in tile (ux, uy), any valuable neighbour (including above
+      // or beside magma) can be pulled in for 30 energy and 25 ticks with no drill wear or quake.
+      if (!goal && s.tractor === 1 && uy >= 5 && uI !== start && !isOpen(s.map[ux][uy + 1])) {
+        const h = hb[uI];
+        const fuelPad = s.fuelmax >= 1000 ? 15 : 3;
+        const eNeed = energy[uI] + 30 + 1.35 * hbe[uI] + idleUse(s) * (du + 25 + h) + fuelPad;
+        if (h < Infinity && eNeed < budget && this.returnOk(s, du + 25, h, ux, uy, budget - eNeed)) {
+          for (let bk = 0; bk < 4; bk++) {
+            const tx = bk === 2 ? ux - 1 : bk === 3 ? ux + 1 : ux;
+            const ty = bk === 0 ? uy - 1 : bk === 1 ? uy + 1 : uy;
+            if (tx < x0 || tx >= x0 + w || ty < 5 || ty >= ROWS) continue;
+            const bv = s.map[tx][ty];
+            if (!this.beamTileOk(s, tx, ty, bv)) continue;
+            const bw = this.worth(s, bv, tx);
+            if (bw <= 0) continue;
+            if (wanted?.has(bv)) wanted.set(bv, wanted.get(bv) + 1);
+            const score = bw / (du + 25 + Math.max(0, h - hHere));
+            if (score > bestScore) {
+              bestScore = score;
+              best = uI;
+              bestName = bv;
+            }
+          }
+        }
       }
       if (du > left) continue;
       const t = tempAt(clockAt(s, du).hrs, ux, uy);
@@ -1609,11 +1831,14 @@ class Autopilot {
     this.lastNext = next;
     const m = s.map;
     if (next.how === DRIVE && y === 4 && s.mode === 1 && this.glideStart(s)) return;
-    // Every second, the way home is timed again from here with the field of the last plan.
+    // Every second, the way home and fuel are timed again from here with the field of the last plan.
     if (!this.goal.startsWith('Going home') && this.home && s.time % 60 === 0) {
       const i = this.idx(x, y);
       const h = x >= this.win.x0 && x <= this.win.x1 ? this.home.dist[i] : Infinity;
-      if (h < Infinity && !this.late && s.time + RET_K * h + RET_ADD >= this.tripEnd) {
+      const he = x >= this.win.x0 && x <= this.win.x1 ? this.home.energy[i] : Infinity;
+      const fuelPad = s.fuelmax >= 1000 ? 15 : 3;
+      if (h < Infinity && ((!this.late && s.time + RET_K * h + RET_ADD >= this.tripEnd)
+          || s.fuel + s.battery < 1.35 * he + fuelPad + idleUse(s) * h)) {
         this.path = null;
         this.keys(s);
         return;
@@ -1648,6 +1873,17 @@ class Autopilot {
           this.status = 'Blasting a way up with dynamite';
           if (!s.expls && s.dyn > 0 && s.digtimr === 0) this.tap(s, K.Z);
           else if (s.dyn === 0) this.path = null;
+        }
+        break;
+      case BLAST_TNT:
+        if (isOpen(m[next.x][next.y])) {
+          next.how = UP;
+          this.flyUp(s, next);
+        } else {
+          this.keys(s);
+          this.status = 'Blasting marble with TNT';
+          if (!s.expls && s.tnt > 0 && s.digtimr === 0) this.tap(s, K.X);
+          else if (s.tnt === 0) this.path = null;
         }
         break;
       case FALL: this.keys(s); break;
@@ -2417,9 +2653,13 @@ class Autopilot {
     const spare = s.money - this.upkeep(s);
     if (s.baseidx >= 2) return null;
     // Once trips have gone past column 300, where rain begins, the Lightning Charger: lightning
-    // then charges the battery of a pod in the air instead of striking it.
-    if (!s.echarger && s.xmax > 300 && spare >= GADGETPRICE[19]) {
-      return { tab: 3, row: 19, name: 'the Lightning Charger', price: GADGETPRICE[19] };
+    // then charges the battery of a pod in the air instead of striking it. Save for it ahead of
+    // dearer upgrades once the pod has the 400 F radiator and 250-hit hull.
+    if (!s.echarger && s.xmax > 300) {
+      if (spare >= GADGETPRICE[19]) {
+        return { tab: 3, row: 19, name: 'the Lightning Charger', price: GADGETPRICE[19] };
+      }
+      if (s.radiator >= 4 && s.hullx >= 5 && s.biox >= 4) return null;
     }
     // The Jet Glider, once the engine can take its load: trips cross the surface far faster.
     if (!s.jet && s.engine >= 4 && spare >= GADGETPRICE[15]) {
@@ -2448,6 +2688,14 @@ class Autopilot {
     if (s.heater < heaters && spare >= GADGETPRICE[17] && !saving) {
       return { tab: 3, row: 17, name: 'a Heating Unit', price: GADGETPRICE[17] };
     }
+    // At the second base: the Natural Gas Burner turns the deep gas pockets into battery charge,
+    // and the Tractor Beam pulls in rich minerals and Mega parts with no drill wear or earthquakes.
+    if (s.baseidx === 1 && s.gasb !== 1 && spare >= GADGETPRICE[12]) {
+      return { tab: 3, row: 12, name: 'the Natural Gas Burner', price: GADGETPRICE[12] };
+    }
+    if (s.baseidx === 1 && s.tractor !== 1 && s.fuelmax >= 2000 && spare >= GADGETPRICE[16]) {
+      return { tab: 3, row: 16, name: 'the Tractor Beam', price: GADGETPRICE[16] };
+    }
     // At the second base, a Teleporter 2 kept in hand once it can spare $200,000: earthquakes
     // there shift tiles deep down and close shafts, and a pod with no way home is lost.
     if (s.baseidx === 1 && s.tel2 < 1 && spare >= 2 * GADGETPRICE[1]) {
@@ -2457,6 +2705,11 @@ class Autopilot {
     // rocks of 80 damage at a time.
     if (s.baseidx === 1 && s.hullfix < 2 && spare >= 3 * GADGETPRICE[5]) {
       return { tab: 3, row: 5, name: 'Hull Repair', price: GADGETPRICE[5] };
+    }
+    // TNT at the second base: breaks marble that earthquakes shift into a shaft, costing $10,000
+    // instead of a $100,000 Teleporter 2.
+    if (s.baseidx === 1 && s.tnt < 4 && spare >= 100000) {
+      return { tab: 3, row: 3, name: 'TNT', price: GADGETPRICE[3] };
     }
     // Three sticks of dynamite, once the radiator lets a trip wait deep through midday: the way
     // out is then blasted through the filled-in shaft. Eight at the second base, where shafts
@@ -2500,9 +2753,14 @@ class Autopilot {
       for (let t = 1; t < 7; t++) if (s.upgrades[col][t]) w += getUpgradePrice(7 * col + t);
     }
     // The gadgets too: the expedition's kit alone is worth $180,000.
-    w += s.tel1 * GADGETPRICE[0] + s.tel2 * GADGETPRICE[1] + s.dyn * GADGETPRICE[2] + s.hullfix * GADGETPRICE[5]
-      + s.drillfix * GADGETPRICE[6] + (s.coalb === 1 ? GADGETPRICE[10] : 0) + (s.petrolr === 1 ? GADGETPRICE[11] : 0)
-      + (s.jet === 1 ? GADGETPRICE[15] : 0) + s.heater * GADGETPRICE[17] + (s.echarger ? GADGETPRICE[19] : 0);
+    w += s.tel1 * GADGETPRICE[0] + s.tel2 * GADGETPRICE[1] + s.dyn * GADGETPRICE[2] + s.tnt * GADGETPRICE[3]
+      + s.shield * GADGETPRICE[4] + s.hullfix * GADGETPRICE[5] + s.drillfix * GADGETPRICE[6]
+      + s.sonb * GADGETPRICE[7] + s.iceb * GADGETPRICE[8]
+      + (s.coalb === 1 ? GADGETPRICE[10] : 0) + (s.petrolr === 1 ? GADGETPRICE[11] : 0)
+      + (s.gasb === 1 ? GADGETPRICE[12] : 0) + (s.nuc === 1 ? GADGETPRICE[13] : 0)
+      + (s.nucx === 1 ? GADGETPRICE[14] : 0) + (s.jet === 1 ? GADGETPRICE[15] : 0)
+      + (s.tractor === 1 ? GADGETPRICE[16] : 0) + s.heater * GADGETPRICE[17]
+      + (s.echarger ? GADGETPRICE[19] : 0);
     return w;
   }
 
@@ -2533,14 +2791,18 @@ class Autopilot {
     if (s.fuel < s.fuelmax - 1 || s.money < this.upkeep(s) || !this.loadSafe(s)) return false;
     const last = this.game.saved ? this.game.savedWorth ?? 0 : 0;
     const gain = this.worthNow(s) - last;
-    const reserve = 5;
+    const reserve = 8;
     if (s.saves <= reserve) return gain > 4 * Math.max(5000, last);
-    // Plenty of saves: every $15,000 gained, at most a quarter of the worth, and after 8 days
-    // without a save so long as the game is worth no less than nine tenths of then, since a loss
-    // goes back to the last save and every day since is lost.
-    if (s.saves > 15) {
+    // Plenty of saves: at the first base every $15,000 gained (at most a quarter of the worth)
+    // while more than 25 saves remain; at the second base every $250,000 (at most a quarter of
+    // the worth) while more than 18 saves remain, keeping plenty for the way east.
+    if (s.baseidx === 0 && s.saves > 25) {
       return gain > Math.max(1500, Math.min(15000, 0.25 * last))
         || (s.days - (this.game.savedDay ?? 0) >= 8 && gain > -0.1 * last);
+    }
+    if (s.baseidx === 1 && s.saves > 18) {
+      return gain > Math.max(50000, Math.min(250000, 0.25 * last))
+        || (s.days - (this.game.savedDay ?? 0) >= 12 && gain > -0.1 * last);
     }
     return gain > Math.max(1500, 0.25 * last);
   }
