@@ -49,6 +49,7 @@ Run everything from the repository root. Python is MSYS2's and is not on Git Bas
 - **Test the MLU 2 autopilot:** `node tools/autopilot_sim2.mjs --seed 1 --ticks 2000000 --trips 5` plays a game of MLU 2 with the autopilot in Node.
   - Saves are kept in memory, so after a loss the autopilot loads its last save as it would in the browser.
   - It prints progress and the autopilot's counters, then how the game ended, with the furthest column, money, tiers, losses by cause, reloads and saves, each loss's state, and, with `--trips n`, a summary of the trips by why they ended and the last n trips.
+  - `--dump prefix` writes the game's last save to `prefix-last.sav` at every save and the first save made in the second base to `prefix-b2.sav`; `--load file` starts from such a file instead of a new game; `--set k=v,...` sets fields of the game state on the first tick of play; `--tree dir` runs another copy of the game modules.
   - It runs the game modules through `web/mlu2/game.js`, so keep those free of page code too.
 - **Build, lint and tests:** there is no build step, linter or test suite. See "Testing in a browser" below.
 

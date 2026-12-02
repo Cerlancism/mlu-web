@@ -146,6 +146,17 @@ const PICK_SLACK = 400;
  * with 600 F those below about 60. Each wait checks its own row.
  */
 const LATE_RADIATOR = 400;
+/**
+ * The hottest ground the plans go through, whatever the radiator: above 500 degrees closed-in
+ * open tiles fill with magma, which then flows down the tunnels the pod has dug.
+ */
+const HOT_GROUND = 488;
+/**
+ * The fuel tank the pod needs before it takes the Mega cooling system, which fits itself when
+ * dug: it burns 0.06 of fuel a tick above 50 degrees, six times the 500 F radiator's, and so
+ * empties a smaller tank in one trip through warm ground.
+ */
+const COOLING_TANK = 3000;
 
 /** The way home is planned to take this much longer than its estimate, and this many ticks more. */
 const RET_K = 1.35;
@@ -178,13 +189,16 @@ const ROWS = 100;
 const TIER = ['engine', 'fueltank', 'cargobay', 'radiator', 'hullx', 'biox', 'drillx', 'batx'];
 const E = 0; const F = 1; const C = 2; const R = 3; const H = 4; const B = 5; const D = 6; const X = 7;
 
+/** Dollars a tick below which the trips from the second base count as no longer paying. */
+const POOR_INCOME = 0.6;
+
 /** Upgrades in the order they are bought, as [column, tier 1 to 7]. */
 const UPGRADE_PLAN = [
   [E, 2], [F, 2], [X, 2], [H, 2], [B, 2], [C, 2], [D, 2], [R, 2], [E, 3], [F, 3], [X, 3], [H, 3],
   [C, 3], [R, 3], [B, 3], [H, 4], [D, 3], [E, 4], [F, 4], [H, 5], [C, 4], [R, 4], [X, 4], [B, 4],
   [D, 4], [E, 5], [C, 5],
-  [F, 5], [H, 6], [B, 5], [R, 5], [F, 6], [E, 6], [C, 6], [R, 6], [D, 5], [H, 7], [E, 7],
-  [C, 7], [R, 7], [B, 6],
+  [F, 5], [H, 6], [B, 5], [R, 5], [F, 6], [E, 6], [X, 5], [H, 7], [D, 5], [B, 6], [C, 6],
+  [D, 6], [E, 7], [X, 6], [C, 7], [F, 7], [B, 7], [R, 6], [R, 7],
 ];
 
 // ---- The autopilot -----------------------------------------------------------------------------
@@ -205,6 +219,7 @@ class Autopilot {
     this.exp = null;
     // Departure minutes whose trip found nothing to dig, until the next purchase.
     this.badDepart = new Map();
+    this.moveOut = { how: 0, ticks: 0, real: 0, e: 0 };
     this.stats = { deaths: {}, reloads: 0, saves: 0, newGames: 0, trips: 0, plans: 0, offRoute: 0,
       digFail: 0, engine: 0, stuck: 0, done: 0 };
     this.reset();
@@ -421,6 +436,11 @@ class Autopilot {
       this.digWait = 0;
       return;
     }
+    // At the second base, a hull repair kit when the hull has no more than one earthquake rock
+    // left, or two while an earthquake drops rocks.
+    if (s.baseidx === 1 && s.hullfix > 0 && s.hull >= 250
+        && s.hullmax - s.hull < (s.earthq && s.rockfall && s.eqtimr < 150 ? 170 : 90)) this.tap(s, K.A);
+    if (this.danger(s)) return;
     if (this.dodge(s)) return;
     this.dodging = false;
     // Rain starting or stopping changes the best way, along the surface above all: planned again.
@@ -446,11 +466,47 @@ class Autopilot {
     else this.keys(s);
   }
 
+  /**
+   * Teleporter 2 home from underground, on a trip from the second base, if it has one and the
+   * base still stands; returns true if it was used.
+   */
+  bail(s, why) {
+    if (s.baseidx !== 1 || s.tel2 <= 0 || s.iposy <= 4 || !s.baseok[1] || s.teltimr > 0 || s.digtimr !== 0) {
+      return false;
+    }
+    this.releaseAll(s);
+    this.tap(s, K.W);
+    if (s.teltimr === 0) return false;
+    this.path = null;
+    this.status = `Teleporter 2 home: ${why}`;
+    this.stats.bails = (this.stats.bails ?? 0) + 1;
+    if (this.trip) this.trip.why = `teleported: ${why}`;
+    return true;
+  }
+
+  /**
+   * About to be lost underground: the frost nearly at its limit, the heat nearly at the
+   * radiator's, the fuel nearly gone, the radiation countdown running, or magma flowed onto its
+   * tile, which burns 10 of the hull a tick. It leaves by Teleporter 2 if it has one; returns
+   * true if it did.
+   */
+  danger(s) {
+    if (s.baseidx !== 1 || s.tel2 <= 0 || s.iposy <= 4) return false;
+    if (s.greentimr > 0) return this.bail(s, 'radiation');
+    if (s.mapmode[s.iposx][s.iposy] === MAGMA && !s.shieldx) return this.bail(s, 'magma');
+    if (s.frostlevel >= 225 && s.temp < s.tempmin) return this.bail(s, 'freezing');
+    if (s.temp >= s.tempmax - 4) return this.bail(s, 'overheating');
+    if (s.fuel + s.battery < 6) return this.bail(s, 'out of fuel');
+    return false;
+  }
+
   startTrip(s) {
     this.stats.trips++;
     this.tripEnd = Infinity;
     this.late = null;
-    this.trip = { money: s.money, start: s.time, depart: this.depart, why: '', deepest: 0, hull0: s.hull };
+    this.trip = { money: s.money, start: s.time, depart: this.depart, why: '', deepest: 0, hull0: s.hull,
+      drill0: s.drill };
+    this.noWay = undefined;
   }
 
   // ---- temperature ----
@@ -496,7 +552,7 @@ class Autopilot {
     if (r) return r;
     const { n, x } = this.tl;
     // Waiting allows no frost: the limits are the radiator's and the frost limit itself.
-    const lim = { hi: s.tempmax - 12, lo: s.tempmin };
+    const lim = { hi: Math.min(s.tempmax - 12, HOT_GROUND), lo: s.tempmin };
     r = new Int16Array(n + 1);
     r[n] = n;
     for (let k = n - 1; k >= 0; k--) r[k] = this.safeAt(s, x, y, k * 300, lim) ? r[k + 1] : k;
@@ -538,6 +594,15 @@ class Autopilot {
   }
 
   /**
+   * Whether a trip may start a wait underground through midday for the next safe spell: not
+   * from the second base, where the wait takes as long as four trips, the radiator's fuel
+   * leaves little to dig with, and earthquakes close the shaft meanwhile.
+   */
+  lateOk(s) {
+    return s.baseidx !== 1;
+  }
+
+  /**
    * Whether a tile at column x, row y, reached du ticks from now, h ticks from home, leaves a
    * way home: in the current safe spell, or by waiting for the next one at its row or at a row
    * below it dug down to, with spare energy.
@@ -548,7 +613,7 @@ class Autopilot {
     if (!this.late && s.time + du + RET_K * h + RET_ADD + PICK_SLACK < this.tripEnd) return true;
     // Waiting for the next spell outlasts the molten surface, which fills the shafts in: the
     // way out is then blasted with dynamite, two sticks at most.
-    if (s.dyn < 2 || s.tempmax < LATE_RADIATOR) return false;
+    if (s.dyn < 2 || s.tempmax < LATE_RADIATOR || (!this.late && !this.lateOk(s))) return false;
     const nxt = this.tl.nxt;
     const leave = this.late ? this.late.leave : nxt ? nxt.from + 200 : Infinity;
     const to = this.late ? this.late.to : nxt ? nxt.to : 0;
@@ -584,7 +649,8 @@ class Autopilot {
     // surface rows, passed on the way in and out, may be colder: 60 degrees without Heating
     // Units, none with them. Frost grows by a twentieth of the whole cold, not of the cold below
     // the limit, so below a heater's limit of −225 a long glide would freeze the pod.
-    return { hi: s.tempmax - 12, lo: s.tempmin + 10, loTransit: s.tempmin - (s.heater > 0 ? 0 : 60) };
+    return { hi: Math.min(s.tempmax - 12, HOT_GROUND), lo: s.tempmin + 10,
+      loTransit: s.tempmin - (s.heater > 0 ? 0 : 60) };
   }
 
   /** Whether the pod may be at column x, row y dt ticks from now. */
@@ -654,6 +720,8 @@ class Autopilot {
       for (let k = -10; k <= 10; k++) this.badDepart.set((this.depart + k + DAY_MIN) % DAY_MIN, 3);
     }
     if (fwd.best >= 0 && this.trip) this.trip.dug = true;
+    if (this.late && home.dist[here] === Infinity && s.time > this.late.leave + 900
+        && this.bail(s, 'no way home')) return;
     if (fwd.best < 0 && this.late) {
       // Nothing to dig before the next safe spell on the surface: wait here for it.
       this.path = null;
@@ -737,16 +805,38 @@ class Autopilot {
     }
     this.topMarbleArr = top;
     // Flowing magma on screen heats the pod by 100 degrees: within 10 columns and 8 rows.
+    // Worked out along the rows first, then down the columns.
+    const wide = new Uint8Array(n);
+    for (let y = 0; y < ROWS; y++) {
+      let last = -99;
+      for (let i = 0; i < w; i++) {
+        if (flowing[y * w + i]) last = i;
+        if (i - last <= 10) wide[y * w + i] = 1;
+      }
+      last = w + 99;
+      for (let i = w - 1; i >= 0; i--) {
+        if (flowing[y * w + i]) last = i;
+        if (last - i <= 10) wide[y * w + i] = 1;
+      }
+    }
     const near = new Uint8Array(n);
-    for (let j = 0; j < n; j++) {
-      if (!flowing[j]) continue;
-      const i = j % w;
-      const y = (j - i) / w;
-      for (let yy = Math.max(0, y - 8); yy <= Math.min(ROWS - 1, y + 8); yy++) {
-        for (let ii = Math.max(0, i - 10); ii <= Math.min(w - 1, i + 10); ii++) near[yy * w + ii] = 1;
+    for (let i = 0; i < w; i++) {
+      let last = -99;
+      for (let y = 0; y < ROWS; y++) {
+        if (wide[y * w + i]) last = y;
+        if (y - last <= 8) near[y * w + i] = 1;
+      }
+      last = ROWS + 99;
+      for (let y = ROWS - 1; y >= 0; y--) {
+        if (wide[y * w + i]) last = y;
+        if (last - y <= 8) near[y * w + i] = 1;
       }
     }
     this.hotMap = near;
+    // The columns where the pod may not dig down from the surface, nor into on row 5.
+    this.nodig = new Set(s.nodig);
+    // Dig costs already worked out for the way home, which reckons every dig at one temperature.
+    this.homeDig = null;
     this.hot = (x, y) => x >= x0 && x < x0 + w && y >= 0 && y < ROWS && near[y * w + (x - x0)] === 1;
   }
 
@@ -776,6 +866,7 @@ class Autopilot {
     const v = s.map[x][y];
     if (v >= 70 && v <= 74) return Infinity;      // hills
     if (v === 33) return Infinity;                // obsidian
+    if (v === 46 && s.fuelmax < COOLING_TANK) return Infinity;
     if (this.avoided(x, y)) return Infinity;
     if ((v === 29 || v === 30) && s.drill < 200) return Infinity;
     const room = this.headroom(s);
@@ -805,7 +896,10 @@ class Autopilot {
     }
     // The load is checked a little colder and deeper than planned, for the margin.
     if (!this.digLoadOk(s, t, y)) return Infinity;
-    if (wear(v, y, t) > s.drill - 1) return Infinity;
+    // On a trip from the second base 100 points of the drill are kept for the way home, or half
+    // of what it left with, if it could not pay for the repair.
+    const keep = this.homeSearch || s.baseidx !== 1 ? 1 : Math.min(100, 0.5 * (this.trip?.drill0 ?? s.drill));
+    if (wear(v, y, t) > s.drill - keep) return Infinity;
     let c = TICKS[down ? DIG_DOWN : DIG_SIDE];
     // The drill's repair, $3 a point: in the cold every tile wears it several times more.
     c += wear(v, y, t) * 3 * this.ticksPerDollar(s);
@@ -814,15 +908,33 @@ class Autopilot {
     return c;
   }
 
+  /**
+   * The cost of digging a tile on the way home: the home field reckons every dig at one
+   * temperature, and a dig down takes as long as one sideways, so each tile is worked out once.
+   */
+  homeDigCost(s, x, y, t) {
+    const i = this.idx(x, y);
+    let memo = this.homeDig;
+    if (!memo) {
+      memo = new Float64Array(this.win.w * ROWS).fill(-1);
+      this.homeDig = memo;
+    }
+    if (memo[i] < 0) memo[i] = this.digCost(s, x, y, true, t);
+    return memo[i];
+  }
+
   /** Whether the engine can dig at row y and temperature t, checked colder and deeper. */
   digLoadOk(s, t, y) {
     const tc = t - 15;
     return load(digUse(tc, y + 0.6) + extras(s, tc)) <= 0.97 * s.engmax - 2;
   }
 
-  /** Ticks a dollar is worth: what the trips earn, roughly. */
+  /**
+   * Ticks a dollar is worth: what the trips earn, roughly. At the second base no less than $0.60
+   * a tick: trips that lose money to repairs would otherwise price every dig out of reach.
+   */
   ticksPerDollar(s) {
-    return 1 / Math.max(0.05, this.income ?? 0.1);
+    return 1 / Math.max(s.baseidx >= 1 ? POOR_INCOME : 0.05, this.income ?? 0.1);
   }
 
   avoided(x, y) {
@@ -850,17 +962,17 @@ class Autopilot {
             && !(v >= 70 && v <= 74) && s.mapmode[vx][vy] !== MAGMA && !this.isLava(vx, vy - 1)) {
           // A last resort: dear, so that the way home flies round rather than blasts through.
           const c = TICKS[BLAST] + GADGETPRICE[2] * this.ticksPerDollar(s) + 3000;
-          return { how: BLAST, ticks: c, real: TICKS[BLAST], e: TICKS[BLAST] * 0.0015 };
+          return this.move(BLAST, c, TICKS[BLAST], TICKS[BLAST] * 0.0015);
         }
         if (!open || vy < 1) return null;
-        return { how: UP, ticks: TICKS[UP], e: TICKS[UP] * (flyUse(s) + extras(s, t)) };
+        return this.move(UP, TICKS[UP], TICKS[UP], TICKS[UP] * (flyUse(s) + extras(s, t)));
       }
-      if (open) return { how: FALL, ticks: TICKS[FALL], e: TICKS[FALL] * 0.0015 };
+      if (open) return this.move(FALL, TICKS[FALL], TICKS[FALL], TICKS[FALL] * 0.0015);
       if (uy < 4 || uy > 98) return null;
       if (uy === 4 && !this.surfaceDigOk(s, ux)) return null;
-      const c = this.digCost(s, vx, vy, true, t);
+      const c = this.homeSearch ? this.homeDigCost(s, vx, vy, t) : this.digCost(s, vx, vy, true, t);
       if (c === Infinity) return null;
-      return { how: DIG_DOWN, ticks: c, e: 50 * (digUse(t, vy) + extras(s, t)) };
+      return this.move(DIG_DOWN, c, c, 50 * (digUse(t, vy) + extras(s, t)));
     }
     if (open) {
       const how = support ? DRIVE : AIR;
@@ -872,13 +984,26 @@ class Autopilot {
       // lightning charges the battery, and acid costs only by the time spent.
       const wet = s.rain && vy <= 4 && !(s.echarger && (how === AIR || glide));
       const ticks = glide ? GLIDE_TICKS : TICKS[how];
-      return { how, ticks: wet ? 4 * ticks : ticks, real: ticks, e: glide ? ticks * glideUse(s) : e };
+      return this.move(how, wet ? 4 * ticks : ticks, ticks, glide ? ticks * glideUse(s) : e);
     }
     if (uy <= 4 || !support) return null;
-    if (uy === 5 && s.nodig.includes(vx)) return null;
-    const c = this.digCost(s, vx, vy, false, t);
+    if (uy === 5 && this.nodig.has(vx)) return null;
+    const c = this.homeSearch ? this.homeDigCost(s, vx, vy, t) : this.digCost(s, vx, vy, false, t);
     if (c === Infinity) return null;
-    return { how: DIG_SIDE, ticks: c, e: 50 * (digUse(t, uy) + extras(s, t)) };
+    return this.move(DIG_SIDE, c, c, 50 * (digUse(t, uy) + extras(s, t)));
+  }
+
+  /**
+   * A move as edge() gives it: its kind, its cost in ticks, the ticks it really takes, and its
+   * energy. The one object is used again for every move, so a caller reads it before the next.
+   */
+  move(how, ticks, real, e) {
+    const o = this.moveOut;
+    o.how = how;
+    o.ticks = ticks;
+    o.real = real;
+    o.e = e;
+    return o;
   }
 
   /** Whether the pod has the Jet Glider and the engine can take its load, with a margin. */
@@ -889,7 +1014,7 @@ class Autopilot {
   /** Whether the pod may dig down from the surface row at column x. */
   surfaceDigOk(s, x) {
     if (x < 4 || x > 4998) return false;
-    if (s.nodig.includes(x)) return false;
+    if (this.nodig.has(x)) return false;
     const m = s.map;
     if (m[x + 1][4] === 71 || m[x + 2][4] === 71) return false;
     if (x > 1 && (m[x - 1][4] === 72 || m[x - 2][4] === 72)) return false;
@@ -914,10 +1039,10 @@ class Autopilot {
     const heap = new Heap(n + 16);
     const bx = BASEX[s.baseidx];
     if (bx < x0 || bx > x1) return { dist, energy, next, how };
-    this.homeSearch = false;
     const t = tempAt(clockAt(s, 0).hrs, s.iposx, s.iposy);
     const door = this.idx(bx, 4);
     this.homeSearch = true;
+    this.homeDig = null;
     cost[door] = 0;
     dist[door] = 0;
     heap.push(0, door);
@@ -927,7 +1052,9 @@ class Autopilot {
       const vy = (vI - vi) / w;
       const vx = x0 + vi;
       const dv = cost[vI];
-      for (const [ux, uy] of [[vx, vy + 1], [vx, vy - 1], [vx - 1, vy], [vx + 1, vy]]) {
+      for (let k = 0; k < 4; k++) {
+        const ux = k === 2 ? vx - 1 : k === 3 ? vx + 1 : vx;
+        const uy = k === 0 ? vy + 1 : k === 1 ? vy - 1 : vy;
         if (ux < x0 || ux > x1 || uy < 0 || uy >= ROWS) continue;
         // The pod in u: it is open, or dug open on the way.
         const uI = this.idx(ux, uy);
@@ -1101,7 +1228,7 @@ class Autopilot {
       const nxt = this.tl.nxt;
       const leave = nxt ? nxt.from + 200 : Infinity;
       const idle = this.waitEnergy(s, s.iposy, 0, leave - s.time) + idleUse(s) * h;
-      if (nxt && s.dyn >= 2 && s.tempmax >= LATE_RADIATOR && leave + RET_K * h + RET_ADD < nxt.to
+      if (nxt && s.dyn >= 2 && this.lateOk(s) && s.tempmax >= LATE_RADIATOR && leave + RET_K * h + RET_ADD < nxt.to
           && this.waitBelow(s, s.iposx, s.iposy, 0, leave - s.time + 0.5 * h)
           && s.fuel + s.battery > 1.3 * home.energy[here] + idle + 5) {
         this.late = { leave, to: nxt.to };
@@ -1140,6 +1267,7 @@ class Autopilot {
       return Math.floor((getPrice(v) * s.money_factor) / 10) + mission;
     }
     if (v === 34) return getWeight(v) + s.cargo > s.cargomax ? 0 : 4e6 * s.money_factor / 10;
+    if (v === 46 && s.fuelmax < COOLING_TANK) return 0;
     if (v >= 42 && v <= 46) return 5e6;
     if (v >= 56 && v <= 61) return 3e6;
     if (v === 54) return s.fuel < s.fuelmax - 50 ? 2.5 * Math.min(200, s.fuelmax - s.fuel) : 0;
@@ -1311,7 +1439,9 @@ class Autopilot {
       }
       if (du > left) continue;
       const t = tempAt(clockAt(s, du).hrs, ux, uy);
-      for (const [vx, vy] of [[ux, uy - 1], [ux, uy + 1], [ux - 1, uy], [ux + 1, uy]]) {
+      for (let k = 0; k < 4; k++) {
+        const vx = k === 2 ? ux - 1 : k === 3 ? ux + 1 : ux;
+        const vy = k === 0 ? uy - 1 : k === 1 ? uy + 1 : uy;
         const ed = this.edge(s, ux, uy, vx, vy, t);
         if (!ed) continue;
         let d = du + ed.ticks;
@@ -1419,15 +1549,21 @@ class Autopilot {
     if (out.length === 1) {
       this.path = null;
       // No way home now, often the molten surface: where the pod is safe it waits for one.
-      this.status = this.safeAt(s, s.iposx, s.iposy, 0) && this.safeAt(s, s.iposx, s.iposy, 3000)
-        && s.fuel + s.battery > 3000 * idleUse(s) + 20
-        ? `Waiting for a way home (${why})` : `Stuck: no way home (${why})`;
+      const safe = this.safeAt(s, s.iposx, s.iposy, 0) && this.safeAt(s, s.iposx, s.iposy, 3000)
+        && s.fuel + s.battery > 3000 * idleUse(s) + 20;
+      // An earthquake shifts tiles deep down and can close a shaft, with marble that dynamite
+      // does not break: with no way home for 1,500 ticks, or where it cannot wait, it leaves by
+      // Teleporter 2.
+      if (this.noWay === undefined) this.noWay = s.time;
+      if ((!safe || s.time - this.noWay > 1500) && this.bail(s, 'no way home')) return;
+      this.status = safe ? `Waiting for a way home (${why})` : `Stuck: no way home (${why})`;
       // Planned again a second later, not every tick.
       this.wait = 60;
       return;
     }
     this.path = out;
     this.at = 1;
+    this.noWay = undefined;
     if (this.trip) this.trip.why = why;
     this.goal = `Going home: ${why}`;
     this.status = this.goal;
@@ -2268,6 +2404,9 @@ class Autopilot {
   /** What a full refuel and repair costs. */
   /** Money kept back from buying: a tank and a half of fuel, and repairs after a bad trip. */
   upkeep(s) {
+    // At the second base a whole drill and 60 % of the hull: an earthquake's rocks cost $1,600
+    // each to mend, and a pod that cannot pay for its repairs digs less and less.
+    if (s.baseidx === 1) return 1.5 * 2.5 * s.fuelmax + 3 * s.drillmax + 0.6 * 20 * s.hullmax;
     return 1.5 * 2.5 * s.fuelmax + 0.5 * 3 * s.drillmax + 0.3 * 20 * s.hullmax;
   }
 
@@ -2303,9 +2442,20 @@ class Autopilot {
     if (s.heater < heaters && spare >= GADGETPRICE[17] && !saving) {
       return { tab: 3, row: 17, name: 'a Heating Unit', price: GADGETPRICE[17] };
     }
+    // At the second base, a Teleporter 2 kept in hand once it can spare $200,000: earthquakes
+    // there shift tiles deep down and close shafts, and a pod with no way home is lost.
+    if (s.baseidx === 1 && s.tel2 < 1 && spare >= 2 * GADGETPRICE[1]) {
+      return { tab: 3, row: 1, name: 'Teleporter 2', price: GADGETPRICE[1] };
+    }
+    // And two hull repair kits there, once it can spare $60,000: an earthquake drops several
+    // rocks of 80 damage at a time.
+    if (s.baseidx === 1 && s.hullfix < 2 && spare >= 3 * GADGETPRICE[5]) {
+      return { tab: 3, row: 5, name: 'Hull Repair', price: GADGETPRICE[5] };
+    }
     // Three sticks of dynamite, once the radiator lets a trip wait deep through midday: the way
-    // out is then blasted through the filled-in shaft.
-    if (s.dyn < 3 && s.tempmax >= LATE_RADIATOR && spare >= GADGETPRICE[2]) {
+    // out is then blasted through the filled-in shaft. Eight at the second base, where shafts
+    // closed by earthquakes are blasted open too.
+    if (s.dyn < (s.baseidx === 1 ? 8 : 3) && s.tempmax >= LATE_RADIATOR && spare >= GADGETPRICE[2]) {
       return { tab: 3, row: 2, name: 'dynamite', price: GADGETPRICE[2] };
     }
     // Before the expedition to the second base, only the upgrades it needs; once they are in,
@@ -2326,6 +2476,9 @@ class Autopilot {
       if (exp && EXP_TIERS[TIER[col]] !== undefined && tier > EXP_TIERS[TIER[col]] && !(col === F && tier <= 5)
           && !(col === H && tier <= 6) && !(col === R && tier <= 5)) continue;
       const price = getUpgradePrice(7 * col + tier - 1);
+      // At the second base, while the trips no longer pay, the next upgrade it can pay for:
+      // the one next in order may cost more than what is left in reach will ever bring in.
+      if (price > spare && s.baseidx === 1 && this.income < POOR_INCOME) continue;
       if (price > spare) return null;
       return { tab: 2, col, row: tier - 1, name: `${TIER[col]} ${tier}`, price };
     }
@@ -2422,7 +2575,7 @@ class Autopilot {
     }
     // The departure with the most minutes of digging before the trip must be home, less half a
     // point for each minute spent waiting. A trip ends with the surface's safe spell, or with
-    // the next one if some row stays safe to wait in between them.
+    // the next one if some row stays safe to wait in between them and the trip may wait.
     let best = s.xhours * 60 + s.xminutes;
     let bestScore = -Infinity;
     for (const ignoreBad of [false, true]) {
@@ -2433,7 +2586,7 @@ class Autopilot {
       while (len < DAY_MIN && surface[(m0 + len) % DAY_MIN]) len++;
       let gap = 0;
       while (len + gap < DAY_MIN && !surface[(m0 + len + gap) % DAY_MIN]) gap++;
-      const refuge = waitRows.some((ok) => {
+      const refuge = this.lateOk(s) && waitRows.some((ok) => {
         for (let k = len - 6; k < len + gap + 4; k++) if (!ok[(m0 + k + DAY_MIN) % DAY_MIN]) return false;
         return true;
       });

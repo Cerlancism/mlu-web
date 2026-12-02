@@ -1,6 +1,7 @@
 // Plays MLU 2 with the autopilot, headless and much faster than real time, to test the autopilot.
 //
 // Usage: node tools/autopilot_sim2.mjs [--seed n] [--games n] [--level 1|2|3] [--ticks n] [--log n]
+//          [--money n] [--trips n] [--tree dir] [--dump prefix] [--load file] [--set k=v,...]
 //
 // Each game starts a new map under the name "autopilot", switches the autopilot on and runs
 // until the game is won (the transmission at column 4980 opens), the autopilot stalls, or for at
@@ -9,9 +10,15 @@
 // prints progress every --log ticks and a line per game: how it ended, the game time, the
 // furthest column, the money, the upgrade tiers, the losses by cause, the reloads and the saves
 // used and left.
+//
+// For testing a later stage without playing up to it: --dump prefix writes the game's save file
+// to prefix-last.sav each time the autopilot saves, and to prefix-b2.sav at its first save in the
+// second base; --load file starts from such a save instead of a new game; --set k=v,... then
+// sets fields of the game state, numbers or true and false, as it leaves the base the first time.
 
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve, dirname } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((out, a, i, all) => {
   if (a.startsWith('--')) out.push([a.slice(2), all[i + 1]]);
@@ -51,17 +58,36 @@ async function play(seed) {
   let scores = [];
   const store = {
     read: async (n) => saves.get(n) ?? null,
-    write: async (n, t) => { saves.set(n, t); return true; },
+    write: async (n, t) => {
+      saves.set(n, t);
+      if (args.dump) {
+        writeFileSync(`${args.dump}-last.sav`, t);
+        if (s.baseidx === 1 && !dumpedB2) {
+          dumpedB2 = true;
+          writeFileSync(`${args.dump}-b2.sav`, t);
+        }
+      }
+      return true;
+    },
     readScores: async () => scores.slice(),
     writeScores: async (list) => { scores = list.slice(); return true; },
   };
+  let dumpedB2 = false;
   const s = createState({ store, settings: { music: false, sounds: false } });
+  if (args.load) {
+    // The start page's second row loads the game named.
+    saves.set('autopilot', readFileSync(args.load, 'utf8'));
+    keyDown(s, 40);
+  }
   for (const c of 'autopilot') keyDown(s, c.toUpperCase().charCodeAt(0));
   keyDown(s, 10);
+  while (s.storeBusy) await null;
   // A head start for testing the later stages: money to buy the upgrades with.
   if (args.money) s.money = Number(args.money);
   const ap = createAutopilot();
   ap.setOn(s, true);
+  if (args.load) ap.game = { name: 'autopilot', level: s.level, saved: true, shun: new Set() };
+  let toSet = args.set ? args.set.split(',').map((kv) => kv.split('=')) : null;
   const started = performance.now();
   let end = 'time limit';
   let ticks = 0;
@@ -84,6 +110,10 @@ async function play(seed) {
     // Saves and loads finish between ticks, as promises.
     if (s.storeBusy || s.startpage || s.menu) await null;
     const wasMsg = s.msg;
+    if (toSet && !s.startpage && !s.menu) {
+      for (const [k, v] of toSet) s[k] = v === 'true' ? true : v === 'false' ? false : Number(v);
+      toSet = null;
+    }
     step(s, ap);
     if (s.is_mission && !wasMission) {
       missions.offered++;
