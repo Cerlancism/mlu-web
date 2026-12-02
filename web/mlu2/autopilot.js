@@ -58,6 +58,8 @@ const driveUse = (s, up) => (up ? 1e-6 * (1300 + s.weight + s.cargo + s.fuel) + 
   : 2e-6 * (2000 + s.cargo + s.fuel) + 0.0015);
 /** Energy a tick of gliding uses. */
 const glideUse = (s) => 0.0015 + 1.5e-5 * (1300 + s.weight + s.cargo + s.fuel) + 0.01;
+/** Heating Units kept at the second base. */
+const BASE2_HEATERS = 4;
 /** Energy a tick of standing still uses, at the worst, with the radiator and heaters running. */
 const idleUse = (s) => 0.0015 + s.radf + s.heatf;
 /** The engine load of a tick's energy use. */
@@ -2434,8 +2436,12 @@ class Autopilot {
     // Heating Units: one once it has the 1,000 L tank, a second once it has the 2,000-point
     // shielding. Each lowers the frost limit, from −100 to −150 and then −225, so every safe
     // spell starts earlier in the morning and ends later in the evening, and the deep rows open
-    // sooner; each draws 0.005 energy a tick below −10 degrees.
-    const heaters = s.fueltank >= 5 ? (s.biox >= 5 ? 2 : 1) : 0;
+    // sooner; each draws 0.005 energy a tick below −10 degrees. At the second base it keeps
+    // four (−375): the ground left in reach there is deep and cold, under and west of the lava
+    // pool, and with two the pod mines out what is warm enough and then finds nothing more in
+    // reach. In the trials three earned no more than two, and five (−425) less than four, with
+    // more pods lost.
+    const heaters = s.baseidx === 1 ? BASE2_HEATERS : s.fueltank >= 5 ? (s.biox >= 5 ? 2 : 1) : 0;
     // Once the expedition's upgrades are in, the money is saved for its kit instead.
     this.expForgot(s);
     const saving = s.baseidx === 0 && s.baseok[1] && !this.exp?.done && this.expTiersMet(s);
