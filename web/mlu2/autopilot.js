@@ -183,7 +183,7 @@ const UPGRADE_PLAN = [
   [E, 2], [F, 2], [X, 2], [H, 2], [B, 2], [C, 2], [D, 2], [R, 2], [E, 3], [F, 3], [X, 3], [H, 3],
   [C, 3], [R, 3], [B, 3], [H, 4], [D, 3], [E, 4], [F, 4], [H, 5], [C, 4], [R, 4], [X, 4], [B, 4],
   [D, 4], [E, 5], [C, 5],
-  [F, 5], [H, 6], [B, 5], [R, 5], [E, 6], [C, 6], [R, 6], [D, 5], [F, 6], [H, 7], [E, 7],
+  [F, 5], [H, 6], [B, 5], [R, 5], [F, 6], [E, 6], [C, 6], [R, 6], [D, 5], [H, 7], [E, 7],
   [C, 7], [R, 7], [B, 6],
 ];
 
@@ -1757,8 +1757,12 @@ class Autopilot {
       if (s.money - cost < this.upkeep(s) + GADGETPRICE[1]) return null;
       this.exp = { active: true, wantSave: true, fails: 0, done: false, lostAt: this.stats.reloads };
     }
+    // The last leg, into the second base, keeps $70,000 back too: a Heating Unit and upkeep
+    // there. A pod that arrives without them can leave only late in the morning, digs just
+    // the rows above the cave under that base, and loses more to earthquakes than it sells.
+    const keep = this.exp?.active && this.tunnelLanding(s) && this.lastLeg(s) ? 70000 : 0;
     for (const n of needs) {
-      if (n.have < n.want && s.money - n.price >= this.upkeep(s) * 0.5) {
+      if (n.have < n.want && s.money - n.price >= this.upkeep(s) * 0.5 + keep) {
         return { tab: 3, row: n.row, name: n.name, price: n.price };
       }
     }

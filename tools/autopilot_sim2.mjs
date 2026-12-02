@@ -110,7 +110,9 @@ async function play(seed) {
     }
     if (s.trans && s.trans_cur === 16) { end = 'won'; break; }
     stalled = ap.status.startsWith('Stalled') || ap.status.startsWith('Stuck') ? stalled + 1 : 0;
-    if (stalled > 20000) { end = `stalled: ${ap.status}`; break; }
+    // 60,000 ticks (200 game minutes): a pod with no way home through the molten surface may
+    // have to wait out the whole midday heat before one opens.
+    if (stalled > 60000) { end = `stalled: ${ap.status}`; break; }
     if (ap.stats.reloads + ap.stats.newGames > 200) { end = 'too many losses'; break; }
     for (const k of ['engine', 'fueltank', 'cargobay', 'radiator', 'hullx', 'drillx']) {
       note(`${k}${s[k]}`, `${k} tier ${s[k]}`);
