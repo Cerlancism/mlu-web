@@ -4243,7 +4243,7 @@ class Autopilot {
       // where dropping 1 row wasn't possible, switch to TNT (clears 2 tiles per blast instead of 1,
       // halving explosive burn!) once gapChain >= 2 and TNT is available (and no magma nearby).
       const useTntGap = gapChain >= 2 && s.tnt > climbReserve && m[wx][iy] !== 33 && this.noNuke(s, ix, iy, 2)
-        && !this.lavaInBox(s, ix, iy, 3);
+        && (s.mapmode[ix][iy] === MAGMA || !this.lavaInBox(s, ix, iy, 3));
       if (useTntGap) {
         this.keys(s, { up: hover });
         if (explReady && s.digtimr === 0) {
