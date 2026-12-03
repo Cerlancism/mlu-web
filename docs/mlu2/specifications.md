@@ -63,7 +63,7 @@ This document specifies the web version of MLU 2, "MLU2: Crematoria", the sequel
   | Exit | Returns to the launcher, keeping the game page's URL parameters, once any save being written is stored. During a game it first asks "Are you sure you want to quit this game?" with Yes, No and Cancel, and leaves only on Yes; on the start page it leaves at once. |
 
   - Message boxes and the question appear over the game screen, with the original's titles and wording. The game keeps running behind them, as it did behind the original's dialogs, but keys go to the box until it is closed. Enter or Esc closes a message box.
-- **Autopilot:** a virtual player that plays the game. It follows the strategy for playing well ([strategy.md](strategy.md)), and so far plays around the first two bases.
+- **Autopilot:** a virtual player that plays the game. It follows the strategy for playing well ([strategy.md](strategy.md)), and plays Easy mode from a new game through to the victory at column 4,980.
   - **Keys only:** before each tick it presses and releases the same keys a player would, so the game's rules are unchanged. It can see the whole game state, the map included, and it keeps its plans apart from the game, so snapshots and saves never hold them.
   - **The player's keys:** while it is on, the player's keys, touches, clicks and mouse moves do not reach the game, except on the start page before it has a game of its own, where they still type a name and start or load a game. Keys held when it is switched on or off are released.
   - **Indicator:** while it is on, the right of the menu bar shows "Autopilot:" and what it is doing, such as "Digging for gold at column 83, 460 ft", with the column and the depth in feet.

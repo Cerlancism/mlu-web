@@ -14,7 +14,7 @@ import { toInt } from './jmath.js';
 
 const K = {
   BACK: 8, ENTER: 10, SHIFT: 16, CTRL: 17, ESC: 27, SPACE: 32, LEFT: 37, UP: 38, RIGHT: 39,
-  DOWN: 40, D1: 49, D2: 50, D3: 51, A: 65, C: 67, Q: 81, S: 83, T: 84, V: 86, W: 87, X: 88, Z: 90,
+  DOWN: 40, D1: 49, D2: 50, D3: 51, A: 65, C: 67, D: 68, Q: 81, S: 83, T: 84, V: 86, W: 87, X: 88, Z: 90,
 };
 
 /** The name the autopilot gives a game it starts itself. */
@@ -157,9 +157,9 @@ const HOT_GROUND = 488;
 /**
  * The fuel tank the pod needs before it takes the Mega cooling system, which fits itself when
  * dug: it burns 0.06 of fuel a tick above 50 degrees, six times the 500 F radiator's, and so
- * empties a smaller tank in one trip through warm ground.
+ * empties a smaller tank on a long crossing through warm ground.
  */
-const COOLING_TANK = 3000;
+const COOLING_TANK = 6000;
 
 /** The way home is planned to take this much longer than its estimate, and this many ticks more. */
 const RET_K = 1.35;
@@ -176,6 +176,31 @@ const RET_ADD = 600;
 const EXP = { hop1: 190, hop2: 910, dig: 2017, hill: 2020, out: 2601, base2: 2603, row: 5 };
 /** The upgrade tiers the expedition needs: engine, fuel tank, radiator, hull and drill. */
 const EXP_TIERS = { engine: 4, fueltank: 4, radiator: 4, hullx: 5, drillx: 4 };
+
+// ---- The endgame expedition from the second base to the victory (column 4,980) ---------------
+//
+// From Base 2 (2,603), once ready, Teleporter 1 from col 2,606 lands over the volcano zone at
+// 3,106..3,156 (row 2). With Shield active against meteors and ash, the pod flies west at row 1
+// to col 3,084 (or east if a strong east wind blows) and jumps by Teleporter 1 to 3,584..3,634,
+// past all volcanoes (which end by 3,580) and short of Hill 3 (3,640). It digs down at 3,637
+// and tunnels east along pure-earth row 5 to col 3,985 (short of 3,990, which destroys Base 2),
+// teleports home to Base 2 to refuel, restock and save, then returns by Teleporter 2 to 3,985,
+// crosses 3,990 to surface at 3,997 and save at Base 3 (4,000). From 4,017 it tunnels east on
+// row 5 to 4,090, drops to row 42 to pass under Obsidian Mass 1 (4,100..4,299, rows 0..39) and
+// above Obsidian Mass 2 (4,400..4,549, rows 60..99), swims through the Magma Chimney
+// (4,650..4,849) with Shield (using Ice Bombs to freeze footing on exit), and at col 4,985
+// blasts up to open sky on row 4 (past Hill 4, which ends at 4,983) to trigger the victory.
+const EXP2 = {
+  hop1: 2606, hop2: 3084, dig3: 3637, hill3: 3640, stage: 3988, out3: 3997, base3: 4000,
+  dig4: 4017, dive: 4090, winX: 4985, row: 5, deepRow: 42,
+};
+/** The upgrade tiers the endgame expedition needs before buying its kit. */
+/** Upgrade tiers needed at Base 2 before starting the endgame expedition (Battery 6 = 6,000 MW). */
+const EXP2_TIERS = { engine: 7, radiator: 5, drillx: 6, batx: 6 };
+/** Minimum fuel tank capacity (Fuel Tank 7 = 3,000 L or Mega Fuel Tank = 6,000 L). */
+const EXP2_FUEL = 3000;
+/** Minimum hull capacity (Hull 7 = 1,200 hits or Mega Hull = 2,000 hits). */
+const EXP2_HULL = 1200;
 
 /** Ticks the Jet Glider takes for a column of the surface, on a long run. */
 const GLIDE_TICKS = 5;
@@ -201,7 +226,7 @@ const UPGRADE_PLAN = [
   [C, 3], [R, 3], [B, 3], [H, 4], [D, 3], [E, 4], [F, 4], [H, 5], [C, 4], [R, 4], [X, 4], [B, 4],
   [D, 4], [E, 5], [C, 5],
   [F, 5], [H, 6], [B, 5], [R, 5], [F, 6], [E, 6], [X, 5], [H, 7], [D, 5], [B, 6], [C, 6],
-  [D, 6], [E, 7], [X, 6], [C, 7], [F, 7], [B, 7], [R, 6], [R, 7],
+  [D, 6], [E, 7], [X, 6], [F, 7], [C, 7], [B, 7], [R, 6], [R, 7],
 ];
 
 // ---- The autopilot -----------------------------------------------------------------------------
@@ -220,6 +245,9 @@ class Autopilot {
     this.game = null;
     // The expedition to the second base, once it is under way; kept across visits.
     this.exp = null;
+    // The endgame expedition from the second base to column 4,980; kept across visits.
+    this.exp2 = null;
+    this.savedBase3 = false;
     // Departure minutes whose trip found nothing to dig, until the next purchase.
     this.badDepart = new Map();
     this.moveOut = { how: 0, ticks: 0, real: 0, e: 0 };
@@ -311,6 +339,13 @@ class Autopilot {
         // The second base: the expedition is over, and the arrival is saved.
         this.exp = { active: false, done: true, wantSave: true };
       }
+      if (screen === 'base' && s.baseidx === 2) {
+        // The abandoned base: save if possible, then continue into the mountain.
+        if (!this.exp2) this.exp2 = { active: true, go: true, finalPush: true, fails: 0 };
+        this.exp2.active = true;
+        this.exp2.go = true;
+        this.exp2.finalPush = true;
+      }
       if (screen === 'play') {
         this.tripEnd = Infinity;
         this.late = null;
@@ -352,6 +387,16 @@ class Autopilot {
     }
     // Three losses on the expedition: back to mining for a while.
     if (this.exp?.active && ++this.exp.fails >= 3) this.expAbort(s, 'lost three times');
+    if (this.exp2) {
+      this.exp2.lastAirlockX = undefined;
+      this.exp2.backupToX = undefined;
+      this.exp2.dropUntilX = undefined;
+      this.exp2.recharging = false;
+    }
+    if (this.exp2?.active && s.baseidx === 1) {
+      this.exp2.go = false;
+      if (s.xmax < 3500 && ++this.exp2.fails >= 4) this.exp2 = { active: false, restUntil: this.tickNo + 100000 };
+    }
   }
 
   // ---- the start page ----------------------------------------------------------------------------
@@ -419,6 +464,10 @@ class Autopilot {
     }
     if (s.trans) {
       this.releaseAll(s);
+      if (s.trans_cur === 16) {
+        this.status = 'Won! Close the transmission and enter the last base';
+        return;
+      }
       this.status = 'Reading a transmission';
       if (++this.transWait > 40) {
         this.transWait = 0;
@@ -430,6 +479,10 @@ class Autopilot {
     if (this.trip && s.iposy > this.trip.deepest) this.trip.deepest = s.iposy;
     if (this.exp?.active && this.exp.go && s.baseidx === 0 && s.entrytimr === 0) {
       this.expedition(s);
+      return;
+    }
+    if ((s.baseidx === 2 || (this.exp2?.active && this.exp2.go && s.baseidx === 1)) && s.entrytimr === 0) {
+      this.endgame(s);
       return;
     }
     if (s.entrytimr > 0 || s.teltimr > 0) {
@@ -533,6 +586,7 @@ class Autopilot {
       this.still = 0;
       return true;
     }
+    const wasCharging = this.charging;
     this.charging = false;
     if (s.tractor !== 1 || s.tr || s.mode !== 1 || s.digtimr !== 0 || s.flame) return false;
     const x = s.iposx;
@@ -545,8 +599,13 @@ class Autopilot {
       if (h < Infinity) homeE = 1.35 * this.home.energy[this.idx(x, y)] + idleUse(s) * h;
     }
     // Infinite battery charging from an adjacent lava rock when the Lava Energy Converter is fitted.
-    if (s.converter && s.battery < s.batmax - 100 && s.fuel + s.battery >= 30
-        && s.temp < s.tempmax - 120) {
+    const inMountain = this.exp2?.active && s.cannon;
+    const batGoal = inMountain ? s.batmax - 100 : Math.min(s.batmax - 100, 1500);
+    // In the Mountain, always top off to full whenever standing next to a dry lava rock (especially
+    // before/inside the 100-col Obsidian Mass 1 where no lava rocks spawn!).
+    const batLow = inMountain ? s.batmax - 250 : Math.min(batGoal - 300, 500);
+    if (s.converter && (wasCharging ? s.battery < batGoal : s.battery < batLow) && s.fuel + s.battery >= 30
+        && s.temp < s.tempmax - 110 && s.mapmode[x][y] !== MAGMA) {
       const dirs = [[1, 0, K.RIGHT], [-1, 0, K.LEFT], [0, 1, K.DOWN], [0, -1, K.UP]];
       for (const [dx, dy, code] of dirs) {
         const tx = x + dx;
@@ -610,7 +669,7 @@ class Autopilot {
     this.tripEnd = Infinity;
     this.late = null;
     this.trip = { money: s.money, start: s.time, depart: this.depart, why: '', deepest: 0, hull0: s.hull,
-      drill0: s.drill };
+      drill0: s.drill, fuelmax0: s.fuelmax, hullmax0: s.hullmax, tempmax0: s.tempmax, sawMega: false };
     this.noWay = undefined;
   }
 
@@ -878,6 +937,7 @@ class Autopilot {
     this.at = 1;
     this.goalScore = fwd.bestScore;
     this.goal = `Digging for ${fwd.bestName} at ${this.where((fwd.best % this.win.w) + x0, Math.floor(fwd.best / this.win.w))}`;
+    if (this.trip && fwd.bestName.startsWith('the Mega')) this.trip.sawMega = true;
     this.status = this.goal;
   }
 
@@ -1024,7 +1084,8 @@ class Autopilot {
     if ((v === 29 || v === 30) && s.drill < 200) return Infinity;
     const room = this.headroom(s);
     if (v === 28 && (!s.gasb || t > 200) && room <= 22) return Infinity;
-    if (v === 31 && !s.converter && room <= 105) return Infinity;
+    const shieldLava = this.mountainMode && (s.shield > 0 || s.shieldx || s.hullmax - s.hull + s.hullfix * 250 >= 250);
+    if (v === 31 && !s.converter && !shieldLava && room <= 105) return Infinity;
     // Carrying two pieces of dark matter can blow up the pod at any tick.
     if (v === 27 && s.minerals[27] >= 1) return Infinity;
     if (s.mapmode[x][y] === MAGMA) return Infinity;
@@ -1032,8 +1093,9 @@ class Autopilot {
     if (v >= 1 && v <= 27 && getWeight(v) + s.cargo <= s.cargomax && s.rx + getRx(v) > s.biomax) {
       return Infinity;
     }
-    // Magma beside or above would flood the tile once it is open.
-    if (this.isLava(x - 1, y) || this.isLava(x + 1, y) || (y > 0 && this.isLava(x, y - 1))) {
+    // Magma beside or above would flood the tile once it is open: allowed in mountain mode with Shield.
+    if (!shieldLava
+        && (this.isLava(x - 1, y) || this.isLava(x + 1, y) || (y > 0 && this.isLava(x, y - 1)))) {
       return Infinity;
     }
     // Marble above in the column may fall on the pod after the dig, 30 damage a rock: room is
@@ -1053,13 +1115,18 @@ class Autopilot {
     if (!this.digLoadOk(s, t, y)) return Infinity;
     // On a trip from the second base 100 points of the drill are kept for the way home, or half
     // of what it left with, if it could not pay for the repair.
-    const keep = this.homeSearch || s.baseidx !== 1 ? 1 : Math.min(100, 0.5 * (this.trip?.drill0 ?? s.drill));
-    if (wear(v, y, t) > s.drill - keep) return Infinity;
+    const keep = this.homeSearch || this.mountainMode || s.baseidx !== 1
+      ? 1 : Math.min(100, 0.5 * (this.trip?.drill0 ?? s.drill));
+    if (wear(v, y, t) > s.drill - keep && !(this.mountainMode && s.drillfix > 0)) return Infinity;
     let c = TICKS[down ? DIG_DOWN : DIG_SIDE];
     // The drill's repair, $3 a point: in the cold every tile wears it several times more.
-    c += wear(v, y, t) * 3 * this.ticksPerDollar(s);
+    c += wear(v, y, t) * (this.mountainMode ? 0.5 : 3 * this.ticksPerDollar(s));
     if (v === 28 && (!s.gasb || t > 200)) c += 20 * 20 * this.ticksPerDollar(s);
-    if (v === 31 && !s.converter) c += 100 * 20 * this.ticksPerDollar(s);
+    if (v === 31 && !s.converter) c += shieldLava ? 60 : 100 * 20 * this.ticksPerDollar(s);
+    if (this.mountainMode && (this.isLava(x - 1, y) || this.isLava(x + 1, y)
+        || (y > 0 && this.isLava(x, y - 1)))) {
+      c += this.fastDrop ? 80 : this.raidMode ? 25000 : this.uWet ? 5000 : (s.shield <= 6 ? 18000 : 11000);
+    }
     return c;
   }
 
@@ -1104,30 +1171,43 @@ class Autopilot {
    */
   edge(s, ux, uy, vx, vy, t) {
     const m = s.map;
-    if (vx < this.win.x0 || vx > this.win.x1 || vy < 0 || vy >= ROWS) return null;
+    const maxY = this.maxRow ?? (ROWS - 1);
+    if (vx < this.win.x0 || vx > this.win.x1 || vy < 0 || vy > maxY) return null;
     const v = m[vx][vy];
     const open = isOpen(v);
-    if (open && this.isLava(vx, vy)) return null;
-    const support = !isOpen(m[ux][uy + 1]);
+    const shielded = this.mountainMode && (s.shield > 0 || s.shieldx || s.hullmax - s.hull + s.hullfix * 250 >= 250);
+    if (open && this.isLava(vx, vy) && !shielded) return null;
+    const uWet = this.mountainMode && (this.isLava(ux, uy) || s.mapmode[ux][uy] === MAGMA);
+    this.uWet = uWet;
+    const lavaStep = open && (this.isLava(vx, vy) || s.mapmode[vx][vy] === MAGMA);
+    const lavaEnter = this.fastDrop ? 120 : this.raidMode ? 25000 : (s.shield <= 6 ? 12000 : 7500);
+    const lavaCost = this.fastDrop ? 120 : (uWet ? 1500 : lavaEnter);
+    const support = !this.uNoFloor && !isOpen(m[ux][uy + 1]);
     if (vx === ux) {
       if (vy === uy - 1) {
-        // On the way home only: a closed tile above, such as a shaft the molten surface or an
-        // earthquake has filled in, is blasted open with dynamite (or TNT for marble).
-        if (!open && this.homeSearch && vy >= 5 && v !== 33 && !(v >= 70 && v <= 74)
-            && s.mapmode[vx][vy] !== MAGMA && !this.isLava(vx, vy - 1)) {
-          if (v !== 30 && s.dyn > 0) {
-            const c = TICKS[BLAST] + GADGETPRICE[2] * this.ticksPerDollar(s) + 3000;
+        // On the way home or climbing out of the mountain: a closed tile above is blasted open
+        // with dynamite (or TNT for marble).
+        const climbCap = s.dyn + 2 * s.tnt;
+        const nearExit = vx >= EXP2.winX - 8 || (vx <= EXP2.out3 + 2 && vx >= EXP2.out3 - 8);
+        const blastBase = nearExit ? 200 : climbCap <= 20 ? 7000 : climbCap <= 40 ? 2400 : 1200;
+        if (!open && (this.homeSearch || this.mountainMode) && vy >= 5 && !(v >= 70 && v <= 74)
+            && !(vy === 5 && this.nodig.has(vx))
+            && (shielded || (s.mapmode[vx][vy] !== MAGMA && !this.isLava(vx, vy - 1)))) {
+          if (v !== 30 && v !== 33 && s.dyn > 0 && (!this.mountainMode || this.noNuke(s, ux, uy, 1))) {
+            const lp = this.mountainMode && this.blastFloods(ux, uy, 1) ? (uWet ? 5000 : lavaEnter + 5000) : 0;
+            const c = this.mountainMode ? blastBase + lp : TICKS[BLAST] + GADGETPRICE[2] * this.ticksPerDollar(s) + 3000;
             return this.move(BLAST, c, TICKS[BLAST], TICKS[BLAST] * 0.0015);
           }
-          if (v === 30 && s.tnt > 0 && this.tntSafe(s, ux, uy)) {
-            const c = TICKS[BLAST_TNT] + GADGETPRICE[3] * this.ticksPerDollar(s) + 5000;
+          if (v !== 33 && s.tnt > 0 && (this.mountainMode ? this.noNuke(s, ux, uy, 2) : this.tntSafe(s, ux, uy))) {
+            const lp = this.mountainMode && this.blastFloods(ux, uy, 2) ? (uWet ? 5000 : lavaEnter + 5000) : 0;
+            const c = this.mountainMode ? blastBase + 300 + lp : TICKS[BLAST_TNT] + GADGETPRICE[3] * this.ticksPerDollar(s) + 5000;
             return this.move(BLAST_TNT, c, TICKS[BLAST_TNT], TICKS[BLAST_TNT] * 0.0015);
           }
         }
-        if (!open || vy < 1) return null;
-        return this.move(UP, TICKS[UP], TICKS[UP], TICKS[UP] * (flyUse(s) + extras(s, t)));
+        if (!open || vy < (this.noSurface ? 5 : 1)) return null;
+        return this.move(UP, lavaStep ? lavaCost : TICKS[UP], TICKS[UP], TICKS[UP] * (flyUse(s) + extras(s, t)));
       }
-      if (open) return this.move(FALL, TICKS[FALL], TICKS[FALL], TICKS[FALL] * 0.0015);
+      if (open) return this.move(FALL, lavaStep ? (this.fastDrop ? 20 : uWet ? 800 : lavaEnter) : TICKS[FALL], TICKS[FALL], TICKS[FALL] * 0.0015);
       if (uy < 4 || uy > 98) return null;
       if (uy === 4 && !this.surfaceDigOk(s, ux)) return null;
       const c = this.homeSearch ? this.homeDigCost(s, vx, vy, t) : this.digCost(s, vx, vy, true, t);
@@ -1144,14 +1224,27 @@ class Autopilot {
       // times the cost, except in the air or gliding with the Lightning Charger, where
       // lightning charges the battery, and acid costs only by the time spent.
       const wet = s.rain && vy <= 4 && !(s.echarger && (how === AIR || glide));
-      const ticks = glide ? GLIDE_TICKS : TICKS[how];
-      return this.move(how, wet ? 4 * ticks : ticks, ticks, glide ? ticks * (glideUse(s) + extras(s, t)) : e);
+      const ticks = lavaStep ? lavaCost : glide ? GLIDE_TICKS : TICKS[how];
+      return this.move(how, wet ? 4 * ticks : ticks, lavaStep ? 18 : ticks,
+        glide ? ticks * (glideUse(s) + extras(s, t)) : e);
     }
-    if (uy <= 4 || !support) return null;
+    if (uy <= 4) return null;
     if (uy === 5 && this.nodig.has(vx)) return null;
+    // Immediately after blasting UP from (ux, uy + 1), the blast already cleared (ux ± 1, uy)
+    // unless it is marble (survives dynamite), obsidian, or a hill: the pod flies straight across.
+    if (this.mountainMode && this.uBlastKind && !(v >= 70 && v <= 74) && v !== 33
+        && (this.uBlastKind === BLAST_TNT || v !== 30) && (shielded || !this.isLava(vx, vy))) {
+      const e = TICKS[AIR] * (driveUse(s, true) + flyUse(s) + extras(s, t));
+      return this.move(AIR, lavaStep ? lavaCost : TICKS[AIR], TICKS[AIR], e);
+    }
+    // In mountain/Hill 3 mode, when floating in static magma with no solid floor below (e.g.
+    // exiting the Magma Chimney), an Ice Bomb freezes magma below into solid earth for footing.
+    // Never blast sideways with dynamite/TNT, which destroys the floor under the next tile too.
+    const floatExit = !support && this.mountainMode && s.map[ux][uy + 1] === MAGMA && s.iceb > 0;
+    if (!support && !floatExit) return null;
     const c = this.homeSearch ? this.homeDigCost(s, vx, vy, t) : this.digCost(s, vx, vy, false, t);
     if (c === Infinity) return null;
-    return this.move(DIG_SIDE, c, c, 50 * (digUse(t, uy) + extras(s, t)));
+    return this.move(DIG_SIDE, floatExit ? c + 3000 : c, c, (floatExit ? 100 : 0) + 50 * (digUse(t, uy) + extras(s, t)));
   }
 
   /**
@@ -1165,6 +1258,55 @@ class Autopilot {
     o.real = real;
     o.e = e;
     return o;
+  }
+
+  /** Whether radius r around (x, y) is free of nuclear bombs (51..53). */
+  noNuke(s, x, y, r) {
+    const m = s.map;
+    for (let dx = -r; dx <= r; dx++) {
+      const xx = x + dx;
+      if (xx < 0 || xx > 4999) continue;
+      for (let dy = -r; dy <= r; dy++) {
+        const yy = y + dy;
+        if (yy < 5 || yy >= ROWS) continue;
+        const v = m[xx][yy];
+        if ((v >= 51 && v <= 53) || (v >= 56 && v <= 61)) return false;
+      }
+    }
+    return true;
+  }
+
+  /** Whether blasting radius r at (x, y) would expose the blast box to magma (left, right or above). */
+  blastFloods(x, y, r) {
+    const x0 = this.win.x0;
+    const x1 = this.win.x1;
+    const R = r + 1;
+    for (let dx = -R; dx <= R; dx++) {
+      const xx = x + dx;
+      if (xx < x0 || xx > x1) continue;
+      for (let dy = -R; dy <= r; dy++) {
+        if (Math.abs(dx) === R && dy === -R) continue;
+        const yy = y + dy;
+        if (yy < 5 || yy >= ROWS) continue;
+        if (this.isLava(xx, yy)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether any tile within radius r around (x, y) (above or beside) has magma. */
+  lavaInBox(s, x, y, r) {
+    const mm = s.mapmode;
+    for (let dx = -r; dx <= r; dx++) {
+      const xx = x + dx;
+      if (xx < 0 || xx > 4999) continue;
+      for (let dy = -r; dy <= r - 1; dy++) {
+        const yy = y + dy;
+        if (yy < 5 || yy >= ROWS) continue;
+        if (mm[xx][yy] === MAGMA) return true;
+      }
+    }
+    return false;
   }
 
   /** Whether setting off TNT at (x, y) is safe: no nuclear bombs, Mega parts, weapons, magma or base 1. */
@@ -1343,6 +1485,8 @@ class Autopilot {
    * tick. Returns true while it is dodging.
    */
   dodge(s) {
+    if (s.shieldx) return false;
+    if (this.mountainMode && s.hullmax - s.hull > 400) return false;
     if (s.mode !== 1 && s.mode !== 3 && s.mode !== 5) return false;
     let threat = null;
     for (let i = 0; i < s.rockexists.length; i++) {
@@ -1593,6 +1737,7 @@ class Autopilot {
     }
     let far = -1;
     let farX = -1;
+    let farDy = Infinity;
     while (heap.n > 0) {
       const popped = heap.key[0];
       const uI = heap.pop();
@@ -1602,14 +1747,23 @@ class Autopilot {
       const uy = (uI - ui) / w;
       const ux = x0 + ui;
       if (goal) {
-        // Towards a goal: the goal itself, or else the tile furthest east reached in time.
-        if (goal.test ? goal.test(ux, uy, du) : uI === goalI) {
+        // Towards a goal: the goal itself (within vertical tolerance if set), or else the tile
+        // furthest east reached in time.
+        const hit = goal.test ? goal.test(ux, uy, du)
+          : goal.tol ? (ux >= goal.x && Math.abs(uy - goal.y) <= goal.tol)
+          : uI === goalI;
+        if (hit) {
           best = uI;
           break;
         }
-        if (!goal.test && ux > farX && uy >= goal.y && uy <= goal.y + 1 && uI !== start) {
-          farX = ux;
-          far = uI;
+        if (!goal.test && ux > px && uI !== start) {
+          const dy = Math.abs(uy - goal.y);
+          const okY = this.mountainMode ? dy <= 25 : (uy >= goal.y && uy <= goal.y + 1);
+          if (okY && (ux > farX || (ux === farX && dy < farDy))) {
+            farX = ux;
+            farDy = dy;
+            far = uI;
+          }
         }
       }
       // A tile dug: it is a target if worth it.
@@ -1662,7 +1816,28 @@ class Autopilot {
         }
       }
       if (du > left) continue;
-      const t = tempAt(clockAt(s, du).hrs, ux, uy);
+      const t = tempAt(clockAt(s, this.mountainMode ? 0 : du).hrs, ux, uy);
+      // In mountain mode, model real blast physics: coming UP from (ux, uy + 1) means (ux, uy + 1)
+      // is open air (no floor to drill sideways from), and stepping sideways out of a BLAST/TNT
+      // crater only has a solid floor if (ux, uy + 1) is marble (for dynamite) or obsidian.
+      this.uNoFloor = false;
+      this.uBlastKind = 0;
+      if (this.mountainMode) {
+        const pI = prev[uI];
+        const uh = how[uI];
+        if (uh === BLAST || uh === BLAST_TNT) this.uBlastKind = uh;
+        if (pI >= 0) {
+          const py = (pI - (pI % w)) / w;
+          const px = x0 + (pI % w);
+          if (px === ux && py === uy + 1) {
+            this.uNoFloor = true;
+          } else if ((uh === AIR || uh === DRIVE) && (how[pI] === BLAST || how[pI] === BLAST_TNT)) {
+            const fv = s.map[ux][uy + 1];
+            const survived = how[pI] === BLAST ? (fv === 30 || fv === 33) : fv === 33;
+            if (!survived) this.uNoFloor = true;
+          }
+        }
+      }
       for (let k = 0; k < 4; k++) {
         const vx = k === 2 ? ux - 1 : k === 3 ? ux + 1 : ux;
         const vy = k === 0 ? uy - 1 : k === 1 ? uy + 1 : uy;
@@ -1672,9 +1847,10 @@ class Autopilot {
         let waitE = 0;
         const vI = this.idx(vx, vy);
         if (d >= dist[vI]) continue;
-        // Towards a goal, only the next 3,000 ticks are checked: the pod leaves by teleporter
-        // when the spell ends, and goes on from there next time.
-        if ((!goal || goal.timed || d < 3000) && !this.safeAt(s, vx, vy, d, lim)) {
+        // Towards a goal, only the next 3,000 ticks are checked (or current time in mountain mode,
+        // where magma penalties inflate d far beyond real ticks).
+        const checkDt = this.mountainMode ? 0 : d;
+        if ((!goal || goal.timed || d < 3000) && !this.safeAt(s, vx, vy, checkDt, lim)) {
           // Not safe yet: the pod may wait where it is, while that stays safe, for up to 3,000
           // ticks until it is, as for deep rows warming up in the morning. It waits only where it
           // can stand still: on ground, which a fall or a hover in the air is not.
@@ -1710,6 +1886,8 @@ class Autopilot {
         }
         heap.push(d, vI);
       }
+      this.uNoFloor = false;
+      this.uBlastKind = 0;
     }
     if (goal && !goal.test && best < 0) best = far;
     if (wanted) this.missionReach = wanted;
@@ -1846,33 +2024,64 @@ class Autopilot {
     }
     // The next tile must be safe when the pod gets there; if it is not, but the pod's own tile
     // is safe for a while, the pod waits where it is and plans again.
-    if (next.how !== FALL && !this.safeAt(s, next.x, next.y, 30)
-        && this.safeAt(s, x, y, 0) && this.safeAt(s, x, y, 600)) {
+    const flim = this.mountainMode ? { hi: s.tempmax - 12, lo: s.tempmin } : undefined;
+    if (next.how !== FALL && !this.safeAt(s, next.x, next.y, 30, flim)
+        && this.safeAt(s, x, y, 0, flim) && this.safeAt(s, x, y, 600, flim)) {
       this.path = null;
       this.keys(s);
       this.status = 'Waiting: too hot or cold ahead';
       this.wait = 60;
       return;
     }
-    // An earthquake dropping rocks: no dig is started, since a pod digging cannot dodge.
+    // An earthquake dropping rocks: no dig is started, since a pod digging cannot dodge (except
+    // when shielded, or in the Mountain with plenty of hull headroom).
     if ((next.how === DIG_DOWN || next.how === DIG_SIDE) && s.earthq && s.rockfall && s.eqtimr < 150
-        && !isOpen(m[next.x][next.y])) {
+        && !isOpen(m[next.x][next.y]) && !s.shieldx
+        && !(this.mountainMode && s.hullmax - s.hull > 400)) {
       this.keys(s);
       this.status = 'Waiting out an earthquake';
       this.stats.quakeWaits = (this.stats.quakeWaits ?? 0) + 1;
       return;
     }
     switch (next.how) {
-      case UP: this.flyUp(s, next); break;
+      case UP:
+        if (!isOpen(m[next.x][next.y])) {
+          this.path = null;
+          this.keys(s);
+          break;
+        }
+        this.flyUp(s, next);
+        break;
       case BLAST:
         if (isOpen(m[next.x][next.y])) {
           next.how = UP;
           this.flyUp(s, next);
-        } else {
+        } else if (m[next.x][next.y] === 30 || m[next.x][next.y] === 33) {
+          // Tile turned into marble or obsidian (e.g. Ice Bomb on lava rock, or earthquake): replan.
+          this.path = null;
           this.keys(s);
+        } else {
+          const hover = isOpen(m[x][y + 1]);
+          const dx = next.x - s.posx;
+          const fire = y === next.y + 1 && x === next.x && !s.expls && s.digtimr === 0;
+          // Hold Up as soon as we fire so the pod rises into the newly blasted tile instead of
+          // dropping into the crater blown out beneath its feet.
+          this.keys(s, { up: fire || (hover && s.posy > next.y + 0.85), left: dx < -0.15, right: dx > 0.15 });
           this.status = 'Blasting a way up with dynamite';
-          if (!s.expls && s.dyn > 0 && s.digtimr === 0) this.tap(s, K.Z);
-          else if (s.dyn === 0) this.path = null;
+          if (fire) {
+            // When climbing 3+ solid rows straight up in the Mountain (e.g. the final climb to
+            // Victory), prefer TNT (clears 2 rows at once) if safe from bombs and nearby magma,
+            // while keeping Dynamite on short climbs so marble ledges stay intact!
+            const next2 = P[this.at + 1];
+            const next3 = P[this.at + 2];
+            const multiUp = this.mountainMode && next2 && next3
+              && next2.x === next.x && next2.y === next.y - 1 && (next2.how === BLAST || next2.how === BLAST_TNT)
+              && next3.x === next.x && next3.y === next.y - 2 && (next3.how === BLAST || next3.how === BLAST_TNT)
+              && s.tnt > 0 && this.noNuke(s, x, y, 2) && !this.lavaInBox(s, x, y, 3);
+            if (multiUp) this.tap(s, K.X);
+            else if (s.dyn > 0) this.tap(s, K.Z);
+            else this.path = null;
+          } else if (s.dyn === 0 && s.tnt === 0) this.path = null;
         }
         break;
       case BLAST_TNT:
@@ -1880,20 +2089,50 @@ class Autopilot {
           next.how = UP;
           this.flyUp(s, next);
         } else {
-          this.keys(s);
-          this.status = 'Blasting marble with TNT';
-          if (!s.expls && s.tnt > 0 && s.digtimr === 0) this.tap(s, K.X);
+          const hover = isOpen(m[x][y + 1]);
+          const dx = next.x - s.posx;
+          const fire = y === next.y + 1 && x === next.x && !s.expls && s.tnt > 0 && s.digtimr === 0;
+          this.keys(s, { up: fire || (hover && s.posy > next.y + 0.85), left: dx < -0.15, right: dx > 0.15 });
+          this.status = 'Blasting rock with TNT';
+          if (fire) this.tap(s, K.X);
           else if (s.tnt === 0) this.path = null;
         }
         break;
-      case FALL: this.keys(s); break;
+      case FALL:
+        if (!isOpen(m[next.x][next.y])) {
+          this.path = null;
+          this.keys(s);
+          break;
+        }
+        this.keys(s);
+        break;
       case DRIVE:
-      case AIR: this.sideways(s, next); break;
+      case AIR:
+        if (!isOpen(m[next.x][next.y])) {
+          this.path = null;
+          this.keys(s);
+          break;
+        }
+        this.sideways(s, next);
+        break;
       case DIG_DOWN:
       case DIG_SIDE:
         if (isOpen(m[next.x][next.y])) {
           next.how = next.how === DIG_DOWN ? FALL : isOpen(m[x][y + 1]) ? AIR : DRIVE;
           this.keys(s);
+          break;
+        }
+        // In mountain mode, floating in static magma beside a wall: freeze footing with an Ice Bomb.
+        if (this.mountainMode && next.how === DIG_SIDE && isOpen(m[x][y + 1])) {
+          this.keys(s, { up: s.posy > y + 0.05 });
+          if (s.map[x][y + 1] === MAGMA && s.iceb > 0 && !s.ibomb && s.fuel + s.battery >= 100) {
+            this.status = 'Freezing magma for footing';
+            this.tap(s, K.D2);
+          } else if (s.ibomb) {
+            this.status = 'Waiting for magma to freeze';
+          } else {
+            this.path = null;
+          }
           break;
         }
         if (prev.x === x && prev.y === y && this.sideBranch(s, x, y, next)) break;
@@ -2481,8 +2720,8 @@ class Autopilot {
   }
 
   /** Why the pod should leave the tunnel now, or ''. */
-  tunnelHome(s) {
-    if (!this.safeAt(s, s.iposx, s.iposy, 500)) return 'the spell is ending';
+  tunnelHome(s, lim = undefined) {
+    if (!this.safeAt(s, s.iposx, s.iposy, 500, lim)) return 'the spell is ending';
     if (s.fuel + s.battery < 30) return 'low on fuel';
     if (s.drill < 40 && s.drillfix === 0) return 'the drill is worn';
     if (s.hullmax - s.hull < 90 && s.hullfix === 0) return 'damaged';
@@ -2494,6 +2733,1589 @@ class Autopilot {
   expAbort(s, why) {
     this.status = `Expedition given up: ${why}`;
     this.exp = { active: false, done: false, restUntil: this.tickNo + 200000 };
+  }
+
+  // ---- the endgame expedition (Base 2 -> column 4,980 victory) ---------------------------------
+
+  /** Whether a specific Mega part tile id still exists in the Base 2 zone (cols 2,000..2,999). */
+  hasMegaTile(s, id) {
+    const m = s.map;
+    for (let x = 2000; x < 3000; x++) {
+      const col = m[x];
+      for (let y = 55; y < ROWS; y++) if (col[y] === id) return true;
+    }
+    return false;
+  }
+
+  /** Whether any essential Mega part (Fuel Tank 43, Hull 45, Cooling 46) still lies under Base 2. */
+  megaNeededLeft(s) {
+    if (s.xmax >= 3500 || (this.emptyTrips ?? 0) >= 2 || (this.noMegaTrips ?? 0) >= 2) return false;
+    const need43 = s.fuelmax < 6000;
+    const need45 = s.hullmax < 2000;
+    // Never wait for Mega Cooling System (46) unless the pod already has the 6,000 L fuel tank
+    // that digCost/worth require before touching it (otherwise an unreachable 43 deadlocks 46).
+    const need46 = s.tempmax < 1200 && s.fuelmax >= COOLING_TANK;
+    if (!need43 && !need45 && !need46) return false;
+    const m = s.map;
+    for (let x = 2000; x < 3000; x++) {
+      const col = m[x];
+      for (let y = 55; y < ROWS; y++) {
+        const v = col[y];
+        if ((v === 43 && need43) || (v === 45 && need45) || (v === 46 && need46)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether the pod's shop upgrades meet the endgame expedition's minimums (ignoring pending Mega parts). */
+  exp2UpgradesMet(s) {
+    for (const [k, tier] of Object.entries(EXP2_TIERS)) if (s[k] < tier) return false;
+    return s.fuelmax >= EXP2_FUEL && s.hullmax >= EXP2_HULL;
+  }
+
+  /** Whether the pod's upgrades (and reachable Base 2 Mega parts) meet the endgame expedition's minimums. */
+  exp2TiersMet(s) {
+    if (!this.exp2UpgradesMet(s)) return false;
+    return !this.megaNeededLeft(s);
+  }
+
+  /** Next Ancient Power Weapon to raid under the volcano zone (cols 3,070..3,520), or null. */
+  nextWeapon(s) {
+    const skip = this.exp2?.skipWeapons;
+    const order = [
+      [58, !s.converter, 'Lava Energy Converter'],
+      [56, !s.cannon, 'Laser Cannon'],
+      [60, !s.nanobots, 'Nanobots'],
+    ];
+    const m = s.map;
+    for (const [id, want, name] of order) {
+      if (!want || skip?.has(id)) continue;
+      for (let x = 3060; x <= 3540; x++) {
+        const col = m[x];
+        for (let y = 55; y < ROWS; y++) {
+          if (col[y] === id) return { id, x, y, name };
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Whether the endgame expedition may be armed/continued from the second base. */
+  exp2Ready(s) {
+    if (s.baseidx !== 1 || !s.baseok[1]) return false;
+    if (this.exp2 && this.tickNo < (this.exp2.restUntil ?? 0)) return false;
+    return this.exp2TiersMet(s);
+  }
+
+  /** Where Teleporter 2 from Base 2's surface would drop the pod inside the Hill 3 tunnel, or null. */
+  tunnel2Landing(s) {
+    const x = s.xmax;
+    if (x < EXP2.hill3 + 1 || x > EXP2.out3) return null;
+    for (let y = 5; y < 100; y++) {
+      if (s.map[x][y] === SPACE) {
+        return y <= 45 ? { x, y } : null;
+      }
+    }
+    return null;
+  }
+
+  /** Gadgets the endgame expedition needs in hand at Base 2: [shop row, name, have, want]. */
+  exp2Needs(s) {
+    const land = this.tunnel2Landing(s);
+    const weapon = this.nextWeapon(s);
+    const staged = !weapon && land !== null && land.x >= EXP2.stage - 5;
+    // Stage 0 (Power Weapon Raids) only needs a lean raid kit (2 Tel 1, 2 Tel 2, 18 Shields);
+    // once all 3 weapons are collected (earning +3M score bonuses!), buy the full Mountain kit
+    // including 16 Teleporter 2s (8 Base-3 cold-night resets).
+    if (weapon) {
+      const rows = [
+        [17, 'a Heating Unit', s.heater, 5],
+        [0, 'Teleporter 1', s.tel1, 2],
+        [1, 'Teleporter 2', s.tel2, 2],
+        [4, 'Shield', s.shield, 18],
+        [5, 'Hull Repair', s.hullfix, 8],
+        [6, 'Drill Repair', s.drillfix, 2],
+        [3, 'TNT', s.tnt, 10],
+        [2, 'dynamite', s.dyn, 20],
+        [8, 'Ice Bomb', s.iceb, 2],
+      ];
+      return rows.map(([row, name, have, want]) => ({ row, name, have, want, price: GADGETPRICE[row] }));
+    }
+    const rows = [
+      [17, 'a Heating Unit', s.heater, 5],
+      [0, 'Teleporter 1', s.tel1, land ? 0 : 2],
+      [1, 'Teleporter 2', s.tel2, staged ? 16 : 17],
+      [4, 'Shield', s.shield, 20],
+      [5, 'Hull Repair', s.hullfix, 20],
+      [6, 'Drill Repair', s.drillfix, 2],
+      [3, 'TNT', s.tnt, 30],
+      [2, 'dynamite', s.dyn, 50],
+      [8, 'Ice Bomb', s.iceb, 20],
+    ];
+    return rows.map(([row, name, have, want]) => ({ row, name, have, want, price: GADGETPRICE[row] }));
+  }
+
+  /** Next gadget to buy for the endgame expedition at Base 2, or null. */
+  exp2Kit(s) {
+    if (!this.exp2Ready(s)) return null;
+    const needs = this.exp2Needs(s);
+    const land = this.tunnel2Landing(s);
+    const weapon = this.nextWeapon(s);
+    const staged = !weapon && land !== null && land.x >= EXP2.stage - 5;
+    // Once staged, past 3,500, or actively raiding weapons, keep only a small refuel margin.
+    const keep = staged || s.xmax >= 3500 || (this.exp2?.active && weapon)
+      ? Math.min(30000, this.upkeep(s) * 0.25) : this.upkeep(s);
+    let cost = 0;
+    for (const n of needs) cost += Math.max(0, n.want - n.have) * n.price;
+    if (!this.exp2?.active) {
+      // Before first crossing col 3,000, wait until we can afford the full Mountain kit plus
+      // $350,000 for restocking across the 3 weapon raids and Hill 3 staging at Base 2 (note:
+      // collecting the 3 weapons also triggers +$1M score milestone bonuses).
+      const fullExtra = land || s.xmax >= 3500 ? 0 : (weapon ? 1200000 : 350000);
+      if (s.money - cost < keep + fullExtra) return null;
+      this.exp2 = { active: true, wantSave: true, fails: 0, finalPush: staged };
+    }
+    if (staged) this.exp2.finalPush = true;
+    for (const n of needs) {
+      if (n.have < n.want && s.money - n.price >= keep) {
+        return { tab: 3, row: n.row, name: n.name, price: n.price };
+      }
+    }
+    return null;
+  }
+
+  exp2KitDone(s) {
+    return this.exp2Needs(s).every((n) => n.have >= n.want);
+  }
+
+  /**
+   * Departure time from Base 2 for the endgame expedition: Base 2 surface safe, surface along the
+   * volcano hops safe if going by surface, and a long safe spell at the target tunnel column.
+   * For the final push, also ensures Base 3 (col 4,000) is safe on arrival so saving there works.
+   */
+  exp2Depart(s) {
+    const lim = this.limits(s);
+    const work = { hi: s.tempmax - 15, lo: s.tempmin };
+    const land = this.tunnel2Landing(s);
+    const weapon = this.nextWeapon(s);
+    const staged = !weapon && land !== null && land.x >= EXP2.stage - 5;
+    const tx = weapon ? weapon.x : staged ? EXP2.base3 : land ? land.x : EXP2.dig3 + 60;
+    const ty = weapon ? 25 : EXP2.row;
+    const at = (m, x, y, L) => {
+      const mm = ((m % DAY_MIN) + DAY_MIN) % DAY_MIN;
+      const tt = tempAt(Math.floor(mm / 60) + (mm % 60) / 60, x, y);
+      return tt <= L.hi && tt >= (y <= 4 ? lim.loTransit : L.lo) && !(y <= 6 && molten(x, mm));
+    };
+    let best = s.xhours * 60 + s.xminutes;
+    let bestLen = -1;
+    for (let m = 0; m < DAY_MIN; m++) {
+      if (!at(m, BASEX[1] + 2, 4, lim)) continue;
+      if (weapon) {
+        const volcLim = { hi: s.tempmax - 115, lo: s.tempmin, loTransit: lim.loTransit };
+        let ok = true;
+        for (let d = 0; d <= 15 && ok; d += 3) {
+          if (!at(m + d, weapon.x, 1, volcLim) || !at(m + d, weapon.x, 4, lim)) ok = false;
+        }
+        if (!ok) continue;
+      } else if (staged) {
+        // Must also be safe at Base 3 (col 4,000) with margin so loadSafe() passes for saving there.
+        const b3Lim = { hi: lim.hi - 4, lo: lim.lo, loTransit: lim.loTransit + 4 };
+        let b3ok = true;
+        for (let d = 0; d <= 15 && b3ok; d += 3) {
+          if (!at(m + d, EXP2.base3 + 3, 4, b3Lim)) b3ok = false;
+        }
+        if (!b3ok) continue;
+      } else if (!land) {
+        let ok = true;
+        // Over the volcanoes (cols 3,060..3,580) flowing magma adds 100 degrees at row 1.
+        const volcLim = { hi: s.tempmax - 115, lo: s.tempmin, loTransit: lim.loTransit };
+        for (let d = 0; d <= 12 && ok; d += 3) {
+          if (!at(m + d, 3120, 1, volcLim) || !at(m + d, EXP2.hop2, 1, volcLim)
+              || !at(m + d, 3600, 1, volcLim) || !at(m + d, EXP2.dig3, 4, lim)) ok = false;
+        }
+        if (!ok) continue;
+      }
+      let len = 0;
+      while (len < DAY_MIN && at(m + len, tx, ty, work)) len++;
+      // With Mega Cooling System (radf = 0.06 > 50 F), prefer cool departures to save radiator fuel.
+      const t0 = tempAt(Math.floor(m / 60) + (m % 60) / 60, tx, ty);
+      const score = len * 10 - (s.radf >= 0.05 && t0 > 50 ? t0 : 0);
+      if (score > bestLen) {
+        bestLen = score;
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Departure time from Base 3 (col 4,000) into the Mountain: picks the warmest start time that
+   * keeps col 4,003 surface safe for 15 minutes and gives a long continuous safe spell on row 42
+   * (and row 5 for the initial 73 tiles) to minimize cold-ground fuel and drill wear.
+   */
+  mountainDepart(s) {
+    const lim = this.limits(s);
+    const work = { hi: s.tempmax - 15, lo: s.tempmin };
+    const at = (m, x, y, L) => {
+      const mm = ((m % DAY_MIN) + DAY_MIN) % DAY_MIN;
+      const tt = tempAt(Math.floor(mm / 60) + (mm % 60) / 60, x, y);
+      return tt <= L.hi && tt >= (y <= 4 ? lim.loTransit : L.lo) && !(y <= 6 && molten(x, mm));
+    };
+    let best = s.xhours * 60 + s.xminutes;
+    let bestScore = -Infinity;
+    // With the Laser Cannon on Row 5, depart near ~7:00 (cool evening, temp ~+200 F) so that:
+    //  1) Base 3 entrance (4,003, row 4) is safe right now,
+    //  2) Row 5 stays safe for the entire ~45,000-tick crossing (~150 min), AND
+    //  3) We reach cols 4,400..4,985 (~90..170 min after departure) right inside deep night
+    //     (temp < -300 F), where the game automatically freezes surrounding magma for free!
+    if (s.cannon) {
+      const row5Hi = s.tempmax - 115;
+      for (let m = 0; m < DAY_MIN; m++) {
+        let ok = true;
+        for (let d = 0; d <= 12 && ok; d += 3) {
+          if (!at(m + d, EXP2.base3 + 3, 4, lim)) ok = false;
+        }
+        if (!ok) continue;
+        let len = 0;
+        while (len < DAY_MIN) {
+          const mm = (m + len) % DAY_MIN;
+          const hrs = Math.floor(mm / 60) + (mm % 60) / 60;
+          const t1 = tempAt(hrs, 4150, 5);
+          const t2 = tempAt(hrs, 4850, 5);
+          if (t1 > row5Hi || t2 > row5Hi || t1 < s.tempmin || t2 < s.tempmin) break;
+          len++;
+        }
+        if (len < 150) continue;
+        // Always depart cool/cold (<= +45 F on resets or with Mega Cooling System, <= +180 F on
+        // initial entry) so Ice Bombs immediately have full 15-tick radius, Mega Cooling burns zero
+        // radiator fuel, and Nanobots still get 250+ minutes of sub-zero night to heal!
+        const isReset = s.xmax >= 4200;
+        const highRadFuel = s.radf >= 0.05;
+        const mm0 = m % DAY_MIN;
+        const t0 = tempAt(Math.floor(mm0 / 60) + (mm0 % 60) / 60, isReset ? s.xmax : 4004, 5) + 100;
+        const maxT0 = (isReset || highRadFuel) ? 45 : Math.min(180, s.tempmax - 150);
+        if (t0 > maxT0) continue;
+        let subZeroMin = 0;
+        for (let d = 0; d <= 260; d += 2) {
+          const mm = (m + d) % DAY_MIN;
+          const hrs = Math.floor(mm / 60) + (mm % 60) / 60;
+          if (tempAt(hrs, 4650, 5) + 100 <= 0) subZeroMin += 2;
+        }
+        const score = subZeroMin * 500 + len * 200 - t0;
+        if (score > bestScore) {
+          bestScore = score;
+          best = m;
+        }
+      }
+      return best;
+    }
+    for (let m = 0; m < DAY_MIN; m++) {
+      let ok = true;
+      for (let d = 0; d <= 15 && ok; d += 3) {
+        if (!at(m + d, EXP2.base3 + 3, 4, lim)) ok = false;
+      }
+      if (!ok) continue;
+      // Row 5 at col 4,050 must stay safe for at least 20 minutes to reach the dive at 4,090.
+      for (let d = 0; d <= 20 && ok; d += 5) {
+        if (!at(m + d, 4050, EXP2.row, work)) ok = false;
+      }
+      if (!ok) continue;
+      // Count continuous safe minutes on row 42 at col 4,500, rewarding warmer (lower-energy) temps.
+      let len = 0;
+      let warm = 0;
+      while (len < 260 && at(m + len, 4500, EXP2.deepRow, work)) {
+        const mm = (m + len) % DAY_MIN;
+        const tt = tempAt(Math.floor(mm / 60) + (mm % 60) / 60, 4500, EXP2.deepRow);
+        warm += Math.min(50, tt);
+        len++;
+      }
+      const score = len * 200 + warm;
+      if (score > bestScore) {
+        bestScore = score;
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  /** Whether magma could flood tile (x, y) when opened: left, right or above (magma never flows up). */
+  lavaFlood(s, x, y) {
+    const mm = s.mapmode;
+    return (x > 0 && mm[x - 1][y] === MAGMA) || (x < 4999 && mm[x + 1][y] === MAGMA)
+      || (y > 0 && mm[x][y - 1] === MAGMA);
+  }
+
+  /** One tick of the endgame expedition, from Base 2 to Victory at column 4,980. */
+  endgame(s) {
+    if (!this.exp2) this.exp2 = { active: true, go: true, finalPush: true, fails: 0 };
+    const e = this.exp2;
+    if (s.teltimr > 0) {
+      this.keys(s, { up: e.hover });
+      return;
+    }
+    const x = s.posx;
+    const ix = s.iposx;
+    const iy = s.iposy;
+
+    // Keep Shield up on the surface when meteors can fall, or in magma during long stretches
+    // (the Base 3 magma drop, the Magma Chimney, or when hull headroom/repair kits run low).
+    // Short single-vein magma contacts in the Mountain are soaked with Hull Repairs (20 x 250 HP)
+    // so Shields are conserved for the Chimney and sustained magma passages.
+    const inMagma = s.mapmode[ix][iy] === MAGMA;
+    let magmaRun = 0;
+    for (let dx = 1; dx <= 20 && ix + dx < 5000; dx++) {
+      if (s.mapmode[ix + dx][iy] === MAGMA) magmaRun++;
+      else break;
+    }
+    const flowNear = (xx) => {
+      const v = s.map[Math.min(4999, Math.max(0, xx))][iy];
+      return v >= 75 && v <= 78;
+    };
+    // Use Shields for high-utilization crossings (>=150 ticks in magma: entering an Obsidian vein,
+    // wide magma runs / Magma Chimney that exceed hull headroom, or horizontal Row-4 magma veins)
+    // so we SAVE Hull Repairs (20 x 250 HP) + Hull bar (2000 HP) to soak short 70-tick non-Obsidian
+    // veins and Chimney/Obsidian exit tails with ZERO Shield ticks wasted dry!
+    const enteringVein = flowNear(ix) || flowNear(ix + 1) || flowNear(ix + 2);
+    const enteringObsVein = ix >= 4095 && ix <= 4295 && enteringVein
+      && (s.map[Math.min(4999, ix + 1)][iy] === 33
+        || s.map[Math.min(4999, ix + 2)][iy] === 33
+        || s.map[Math.min(4999, ix + 3)][iy] === 33);
+    const row4MagmaRun = iy === 5 && s.mapmode[ix][4] === MAGMA && s.mapmode[Math.min(4999, ix + 1)][4] === MAGMA;
+    const hullHeadroom = s.hullmax - s.hull - 45;
+    // When Hull Repairs are spent and we are entering a full flowing vein without enough hull
+    // headroom (>= 780 HP) to soak the vein, pop Shield IMMEDIATELY instead of wasting our
+    // 100..750 HP headroom before popping a Shield anyway!
+    const cantSoakVein = s.hullfix === 0 && enteringVein && hullHeadroom < 780;
+    const longMagmaRun = magmaRun >= 5 && (magmaRun * 105 + 150 > hullHeadroom + s.hullfix * 250);
+    const bigMagma = (!s.cannon && ix >= EXP2.base3 && ix < 4025 && iy < 26)
+      || longMagmaRun
+      || row4MagmaRun
+      || (ix < EXP2.base3 && iy >= 5)
+      || (enteringObsVein && s.hullfix > 0 && s.shield > 4)
+      || cantSoakVein;
+    // Soak short magma contacts (and the last ticks of an Obsidian vein) on Hull + Hull Repairs
+    // down to 45 HP headroom before popping a precious Shield (checked every tick, magma is 10 HP/tick).
+    const lowHull = (s.hullmax - s.hull < 45) || (s.temp >= s.tempmax - 115);
+    const base3SafeEntry = ix >= 4000 && ix <= 4004 && iy === 4
+      && ((s.xmax >= 4020 && s.tel2 > 0) || s.hullmax - s.hull > 400);
+    const onOpenSurface = iy <= 4 && !base3SafeEntry && (ix < 4004 || ix >= EXP2.winX - 6 || s.map[ix][0] === SPACE);
+    const needShield = (onOpenSurface && (ix >= 2990 || s.xmax > 3500))
+      || (inMagma && (bigMagma || lowHull));
+    if (needShield && !s.shieldx && s.shield > 0) this.tap(s, K.V);
+
+    if (s.mode === 2 || s.mode === 4) return;
+    if (s.mode === 5 && s.fallspd > 7.9 && !this.held.has(K.UP)) this.tap(s, K.UP);
+
+    // Auto-repair drill & hull during the endgame push (use full 250 HP per Hull Repair, zero waste).
+    if (s.drill < 400 && s.drillfix > 0 && s.digtimr === 0) this.tap(s, K.S);
+    if (s.hull >= 250 && s.hullfix > 0 && s.digtimr === 0) this.tap(s, K.A);
+    // Hold still while an Ice Bomb is expanding (15 ticks) OR while night-cold auto-freeze
+    // (s.freezetimr, cols > 4,400 when temp < -300 F) is about to harden all surrounding magma for free!
+    if (s.ibomb || (s.freezetimr > 0 && (ix < 3000 || ix > 4400))) {
+      this.keys(s, { up: isOpen(s.map[ix][iy + 1]) && s.posy > iy + 0.05 });
+      this.status = s.ibomb ? 'Endgame: waiting for magma to freeze' : 'Endgame: night-freezing surrounding magma';
+      return;
+    }
+    // Magma airlock seal inside the Mountain once below the rows 6..24 magma layer (and outside
+    // the Magma Chimney):
+    //  1) Dynamite vaporizes all static MAGMA (79) inside its 3x3 box (|dx|<=1, |dy|<=1). If no
+    //     flowing magma (75..78) is inside that 3x3 box and no magma sits on its outer rim
+    //     (dx=±2, dy=-1..1 or dy=-2, dx=-1..1), 1 Dynamite leaves us 100% dry immediately.
+    //  2) Otherwise, if static magma is leaking onto us from behind or above and no flowing magma
+    //     is immediately adjacent (|dx|<=1, dy=-1..0), freeze a solid plug with 1 Ice Bomb so
+    //     stepping 1 tile east puts the plug on the outer rim and lets Dynamite clear us dry.
+    // Row-5/6 Laser Highway zero-dynamite magma seal: if we just stepped onto dry SPACE with
+    // static MAGMA (79) right behind us (ix - 1, iy), firing 1 Ice Bomb while our own tile is
+    // still SPACE freezes (ix - 1, iy) into solid earth while keeping our own tile 100% dry
+    // (no dynamite needed, no hole blown in Row 6!).
+    const chimneyAhead = (ix >= 4700 && ix <= 4747)
+      || (s.mapmode[Math.min(4999, ix + 1)][iy] === MAGMA
+        && s.mapmode[Math.min(4999, ix + 2)][iy] === MAGMA
+        && s.mapmode[Math.min(4999, ix + 3)][iy] === MAGMA);
+    const nightAutoFreezeNow = ix > 4400 && (s.freezetimr > 0 || s.temp < -300);
+    if (s.cannon && !s.cannonx && !s.ibomb && !s.expls && s.digtimr === 0
+        && ix >= 4008 && !chimneyAhead && !nightAutoFreezeNow && iy >= 5 && iy <= 10
+        && s.map[ix][iy] === SPACE && s.map[ix - 1][iy] === MAGMA
+        && s.mapmode[ix][iy - 1] !== MAGMA
+        && s.mapmode[Math.min(4999, ix + 1)][iy] !== MAGMA
+        && s.iceb > 0 && s.fuel + s.battery >= 100 && s.temp < 780
+        && Math.abs(ix - (e.lastAirlockX ?? -99)) >= 3) {
+      e.lastAirlockX = ix;
+      this.status = 'Endgame: dry-sealing magma behind pod with Ice Bomb';
+      this.tap(s, K.D2);
+      this.path = null;
+      return;
+    }
+    const flowAhead = (xx) => {
+      const v = s.map[Math.min(4999, xx)][iy];
+      return v >= 75 && v <= 78;
+    };
+    const inDryZone = !s.cannonx && ix >= EXP2.base3 && !chimneyAhead
+      && ((iy >= 26)
+        || (s.cannon && iy >= 5 && iy <= 10
+          && ix >= 4010 && !flowAhead(ix + 1) && !flowAhead(ix + 2))
+        || (!s.cannon && iy === 5 && !isOpen(s.map[ix][6]) && ix >= 4300
+          && !flowAhead(ix + 1) && !flowAhead(ix + 2)));
+    const minAirlockGap = s.cannon && iy <= 10 ? 4 : 2;
+    const explReady = this.tickNo - (e.lastExplTick ?? -99) >= 5;
+    if (inDryZone && s.map[ix][iy] === MAGMA && !s.ibomb && s.digtimr === 0) {
+      let dynRimMagma = false;
+      const rimMaxDy = s.cannon && iy === 5 ? 0 : 1;
+      for (let dx = -2; dx <= 2 && !dynRimMagma; dx++) {
+        const xx = ix + dx;
+        if (xx < 0 || xx > 4999) continue;
+        for (let dy = -2; dy <= 1; dy++) {
+          const yy = iy + dy;
+          if (yy < 4 || yy >= ROWS) continue;
+          // Dynamite never clears Row 4 (j > 4), so ANY magma on Row 4 directly above our 3x3
+          // blast (dx=-1..1, yy=4) immediately re-floods Row 5!
+          const row4Ceiling = iy === 5 && yy === 4 && Math.abs(dx) <= 1;
+          const onRim = row4Ceiling || (Math.abs(dx) === 2 && dy >= -1 && dy <= rimMaxDy) || (dy === -2 && Math.abs(dx) <= 1);
+          if (onRim) {
+            if (s.mapmode[xx][yy] === MAGMA) { dynRimMagma = true; break; }
+          } else if (Math.abs(dx) <= 1 && Math.abs(dy) <= rimMaxDy) {
+            const v = s.map[xx][yy];
+            if (v >= 75 && v <= 78) { dynRimMagma = true; break; }
+          }
+        }
+      }
+      if (!dynRimMagma && explReady && (s.dyn > 0 || s.tnt > 0) && this.noNuke(s, ix, iy, s.dyn > 0 ? 1 : 2)) {
+        e.lastExplTick = this.tickNo;
+        this.status = s.dyn > 0 ? 'Endgame: clearing magma airlock with dynamite' : 'Endgame: clearing magma airlock with TNT';
+        this.tap(s, s.dyn > 0 ? K.Z : K.X);
+        this.path = null;
+        return;
+      }
+      const leak = (ix > 0 && s.map[ix - 1][iy] === MAGMA) || (iy > 4 && s.map[ix][iy - 1] === MAGMA);
+      // East of col 4,400 when s.temp < -300 F (deep night), opening the next tile triggers
+      // s.freezetimr = 5 which auto-freezes all surrounding static magma for FREE (0 Ice Bombs!).
+      const nightAutoFreeze = ix > 4400 && (s.freezetimr > 0 || s.temp < -300);
+      if (dynRimMagma && leak && !nightAutoFreeze && s.iceb > 0 && (s.dyn > 0 || s.tnt > 0)
+          && s.fuel + s.battery >= 100 && s.temp < 780 && Math.abs(ix - (e.lastAirlockX ?? -99)) >= minAirlockGap) {
+        // Do not waste an Ice Bomb if:
+        //  1) flowing magma (75..78) is directly adjacent (|dx|<=1, dy=minDy..0), OR
+        //  2) another flowing magma vein lies within 6 tiles east (cross both together, seal once!), OR
+        //  3) ceiling magma on row iy-1 lies within 1..4 tiles east (would immediately re-flood us!).
+        let badSeal = false;
+        const minDy = iy === 6 ? -2 : -1;
+        for (let dx = -1; dx <= 1 && !badSeal; dx++) {
+          const xx = ix + dx;
+          if (xx < 0 || xx > 4999) continue;
+          for (let dy = minDy; dy <= 0; dy++) {
+            const yy = iy + dy;
+            if (yy < 4 || yy >= ROWS) continue;
+            const v = s.map[xx][yy];
+            if (v >= 75 && v <= 78) { badSeal = true; break; }
+          }
+        }
+        if (!badSeal && s.cannon && iy >= 5 && iy <= 10) {
+          for (let dx = 1; dx <= 6 && ix + dx < 5000 && !badSeal; dx++) {
+            const v = s.map[ix + dx][iy];
+            if (v >= 75 && v <= 78) badSeal = true;
+            if (dx <= 4 && s.mapmode[ix + dx][iy - 1] === MAGMA) badSeal = true;
+            if (iy === 6 && dx <= 4 && s.mapmode[ix + dx][4] === MAGMA) badSeal = true;
+          }
+        }
+        if (!badSeal) {
+          e.lastAirlockX = ix;
+          this.status = 'Endgame: freezing magma shaft behind pod';
+          this.tap(s, K.D2);
+          this.path = null;
+          return;
+        }
+      }
+    }
+
+    // Stage 2: At Base 3 or inside the Mountain (col >= 4,000, or past Base 2).
+    if (s.baseidx === 2 || ix >= EXP2.base3) {
+      this.mountain(s);
+      return;
+    }
+    // Stage 1B: Inside Hill 3 tunnel (or surfacing to enter Base 3).
+    if (ix >= EXP2.dig3 - 2 && (iy >= 5 || ix >= EXP2.out3 - 2)) {
+      this.hill3Tunnel(s);
+      return;
+    }
+    // Stage 0: Power Weapon Raids (Lava Energy Converter 58, Laser Cannon 56, Nanobots 60) under
+    // the volcano zone (cols 3,070..3,520, rows 60..98) using single-hop Teleporter 1 jumps from
+    // the Base 2 flat surface, direct drilling (never Tractor Beam!), and Teleporter 2 home.
+    if (s.baseidx === 1 && s.baseok[1]) {
+      const weapon = this.nextWeapon(s);
+      // Just finished collecting a weapon underground in the volcano zone: Teleporter 2 home!
+      if (ix >= 3050 && ix < EXP2.dig3 - 2 && iy >= 5 && (!weapon || (e.raidId && e.raidId !== weapon.id))) {
+        this.keys(s);
+        this.path = null;
+        e.raidId = null;
+        e.raidEntry = null;
+        e.raidStuck = 0;
+        if (s.tel2 > 0 && s.digtimr === 0) {
+          e.wantSave = true;
+          this.status = 'Endgame: weapon collected — Teleporter 2 to Base 2';
+          this.tap(s, K.W);
+        }
+        return;
+      }
+      if (weapon) {
+        this.raidWeapon(s, weapon);
+        return;
+      }
+    }
+    // Stage 1A: On Base 2 surface -> Teleporter 2 into Hill 3 tunnel, or Teleporter 1 over volcanoes.
+    if (ix < 3050) {
+      const land = this.tunnel2Landing(s);
+      const staged = land !== null && land.x >= EXP2.stage - 5;
+      if (land && (s.tel2 >= 2 || (staged && s.tel2 >= 1))) {
+        this.status = 'Endgame: Teleporter 2 to Hill 3 tunnel';
+        e.hover = false;
+        this.keys(s);
+        if (s.flame) this.tap(s, K.SHIFT);
+        else this.tap(s, K.W);
+        return;
+      }
+      if (s.tel1 < 2) {
+        this.exp2 = { active: false, restUntil: this.tickNo + 100000 };
+        return;
+      }
+      // Safety check: if the volcano sky at row 1 is currently too hot (with +100 F flowing
+      // magma), step back into Base 2 to choose a cooler departure time rather than jumping.
+      const vTemp = tempAt(clockAt(s, 30).hrs, 3130, 1) + 100;
+      if (vTemp > s.tempmax - 15) {
+        this.status = 'Endgame: returning to Base 2 for a cooler departure';
+        this.keys(s, { left: true });
+        return;
+      }
+      this.status = 'Endgame: first jump over Hill 2';
+      if (!s.shieldx && s.shield > 0) this.tap(s, K.V);
+      if (this.cruise(s, EXP2.hop1)) {
+        e.hover = true;
+        this.keys(s, { up: true });
+        if (s.digtimr === 0 && s.tel1 > 0 && s.map[ix][iy] === SPACE) this.tap(s, K.Q);
+      }
+      return;
+    }
+    // Over the volcano zone (3,050..3,584): hover at row 1 with Shield and jump from col 3,084
+    // (or fly east if a strong east wind blocks flying west).
+    if (ix < 3585) {
+      e.hover = true;
+      if (s.flame) {
+        this.tap(s, K.SHIFT);
+        return;
+      }
+      if (s.tel1 > 0 && ix <= 3170 && !(s.wind && s.windspd >= 15)) {
+        if (ix > 3089 || iy > 2) {
+          this.status = 'Endgame: positioning over volcanoes for second jump';
+          this.keys(s, { up: s.posy > 1.2, left: ix > 3088, right: ix < 3070 });
+          return;
+        }
+        if (!s.right_side) {
+          this.keys(s, { up: s.posy > 1.2 });
+          this.tap(s, K.RIGHT);
+          return;
+        }
+        this.status = 'Endgame: jumping over the volcanoes';
+        this.keys(s, { up: true });
+        if (s.digtimr === 0 && s.map[ix][iy] === SPACE) this.tap(s, K.Q);
+        return;
+      }
+      // Fallback: fly east at row 1 straight across the volcano zone.
+      this.status = 'Endgame: flying east over volcanoes';
+      this.keys(s, { up: s.posy > 1.2, right: true });
+      return;
+    }
+    // Past the volcanoes (3,585..3,639): move to col 3,637, land and dig down under Hill 3
+    // (or drop straight in if a meteor already opened row 5 there).
+    e.hover = false;
+    const dx = EXP2.dig3 - x;
+    this.status = 'Endgame: to Hill 3 tunnel entrance';
+    if (Math.abs(dx) > 0.2) {
+      if (s.flame) this.tap(s, K.SHIFT);
+      this.keys(s, { up: s.posy > 3.05 || (isOpen(s.map[ix][5]) && ix !== EXP2.dig3), left: dx < 0, right: dx > 0 });
+      return;
+    }
+    this.keys(s);
+    if (s.mode === 1 && iy === 4 && !isOpen(s.map[ix][5])) this.tap(s, K.DOWN);
+  }
+
+  /**
+   * Stage 0: Raids one Ancient Power Weapon (58 Lava Energy Converter, 56 Laser Cannon, or 60
+   * Nanobots) under cols 3,070..3,520 via a single Teleporter 1 jump from the flat Base 2 surface,
+   * direct drilling to (w.x, w.y) (Tractor Beam cannot collect ancient weapons), and Teleporter 2
+   * straight back into Base 2 to restock and save.
+   */
+  raidWeapon(s, w) {
+    const e = this.exp2;
+    const x = s.posx;
+    const ix = s.iposx;
+    const iy = s.iposy;
+    const m = s.map;
+    if (e.raidId !== w.id) {
+      e.raidId = w.id;
+      e.raidEntry = null;
+      e.raidStuck = 0;
+      this.path = null;
+    }
+    // 1. On Base 2 surface (valley 2,601..2,649 before Hill 2B at 2,650):
+    //    If a previous raid already opened a shaft at s.xmax right near w.x, Teleporter 2 straight
+    //    into (s.xmax, 5) with 20 fresh Shields! Otherwise drive to tx in 2,606..2,644 and
+    //    Teleporter 1 straight over Hill 2B into the volcano sky (3,106..3,194).
+    if (ix < 3050) {
+      let raidTel2Y = -1;
+      if (s.xmax >= w.x - 50 && s.xmax <= w.x + 50 && s.tel2 >= 2) {
+        for (let j = 5; j < 98; j++) {
+          if (m[s.xmax][j] === SPACE) { raidTel2Y = j; break; }
+        }
+      }
+      if (raidTel2Y >= 5) {
+        this.keys(s);
+        if (s.flame) this.tap(s, K.SHIFT);
+        else if (s.digtimr === 0) this.tap(s, K.W);
+        this.status = `Endgame: Teleporter 2 straight to shaft (${s.xmax}, ${raidTel2Y}) for ${w.name}`;
+        return;
+      }
+      const needTel1 = w.x > 3350 ? 2 : 1;
+      e.raidSkyTicks = 0;
+      if (s.tel1 < needTel1 || s.tel2 < 1) {
+        this.keys(s, { left: true, up: isOpen(m[ix][5]) || s.posy > 3.8 });
+        this.status = `Endgame: returning to Base 2 for teleporters (${w.name})`;
+        return;
+      }
+      const vTemp = tempAt(clockAt(s, 30).hrs, w.x, 1) + 100;
+      if (vTemp > s.tempmax - 15) {
+        this.status = `Endgame: returning to Base 2 for cooler volcano sky (${w.name})`;
+        this.keys(s, { left: true, up: isOpen(m[ix][5]) || s.posy > 3.8 });
+        return;
+      }
+      // For far-east weapons (w.x > 3,350), jump from 2,606 -> ~3,130 -> 3,084 -> ~3,600 (saves 10+ Shields!).
+      const tx = w.x > 3350 ? EXP2.hop1 : Math.min(2644, Math.max(2606, w.x - 525));
+      this.status = `Endgame: driving to col ${tx} to jump for ${w.name}`;
+      if (this.cruise(s, tx)) {
+        if (!s.right_side) {
+          this.keys(s);
+          this.tap(s, K.RIGHT);
+          return;
+        }
+        e.hover = true;
+        if (!s.shieldx && s.shield > 0) this.tap(s, K.V);
+        this.keys(s, { up: true });
+        if (s.digtimr === 0 && s.tel1 > 0 && m[ix][iy] === SPACE) this.tap(s, K.Q);
+      }
+      return;
+    }
+    // 2. In volcano sky (iy <= 4): for far-east weapons (w.x > 3,340) while west of 3,200, take a
+    //    second Teleporter 1 jump from col 3,084 -> ~3,600 (only ~80 cols from 3,520 instead of
+    //    flying 360 cols across the volcano sky!). Then fly at row 1..2 to nearest safe entry col.
+    if (iy <= 4) {
+      e.hover = true;
+      if (s.flame) {
+        this.tap(s, K.SHIFT);
+        return;
+      }
+      // Take Jump #2 (3,084 -> ~3,600) for far-east weapons unless a strong east wind (windspd > 8)
+      // would make flying west from 3,600 slow.
+      if (w.x > 3350 && ix <= 3190 && s.tel1 > 0 && (!s.wind || s.windspd <= 8)) {
+        if (ix > 3089 || iy > 2) {
+          this.status = `Endgame: positioning at 3084 for second jump (${w.name})`;
+          this.keys(s, { up: s.posy > 1.2, left: ix > 3088, right: ix < 3070 });
+          return;
+        }
+        if (!s.right_side) {
+          this.keys(s, { up: s.posy > 1.2 });
+          this.tap(s, K.RIGHT);
+          return;
+        }
+        this.status = `Endgame: second jump toward ${w.name}`;
+        this.keys(s, { up: true });
+        if (s.digtimr === 0 && m[ix][iy] === SPACE) this.tap(s, K.Q);
+        return;
+      }
+      e.raidSkyTicks = (e.raidSkyTicks ?? 0) + 1;
+      if (e.raidSkyTicks === 1 || e.raidSkyTicks % 150 === 0) {
+        if (e.raidSkyTicks >= 150 && Math.abs(ix - (e.skyCheckX ?? ix)) < 4) {
+          e.skyStallCount = (e.skyStallCount ?? 0) + 1;
+        } else {
+          e.skyStallCount = 0;
+        }
+        e.skyCheckX = ix;
+      }
+      // Drop early underground if headwind stalls flight (or east wind blocks flying west, or Shields <= 8).
+      const headwindBlock = s.wind && ((w.x < ix - 8 && s.windspd >= 8) || (w.x > ix + 8 && s.windspd <= -8));
+      const skyStalled = headwindBlock || (e.skyStallCount ?? 0) >= 2 || (e.raidSkyTicks > 200 && s.shield <= 8);
+      const anchor = skyStalled ? Math.min(3555, Math.max(3060, ix)) : w.x;
+      if (!e.raidEntry || skyStalled || m[e.raidEntry][4] !== SPACE || s.mapmode[e.raidEntry][5] === MAGMA) {
+        const nodig = new Set(s.nodig);
+        let bestX = -1, bestScore = Infinity;
+        for (let sx = Math.max(3060, anchor - 55); sx <= Math.min(3555, anchor + 55); sx++) {
+          if (m[sx][4] !== SPACE || nodig.has(sx) || m[sx][5] === 33 || s.mapmode[sx][5] === MAGMA) continue;
+          let mag = 0;
+          for (let y = 5; y <= 15; y++) if (s.mapmode[sx][y] === MAGMA) mag++;
+          const sc = Math.abs(sx - anchor) + mag * 25;
+          if (sc < bestScore) { bestScore = sc; bestX = sx; }
+        }
+        e.raidEntry = bestX >= 0 ? bestX : Math.min(3555, Math.max(3060, anchor));
+        if (skyStalled) { e.raidSkyTicks = 0; e.skyStallCount = 0; }
+      }
+      const sx = e.raidEntry;
+      const dx = sx - x;
+      if (Math.abs(dx) > 1.2 || (Math.abs(dx) > 0.25 && iy < 4 && m[ix][4] !== SPACE)) {
+        this.status = `Endgame: flying to entry col ${sx} for ${w.name}`;
+        this.keys(s, { up: s.posy > 1.6, left: dx < 0, right: dx > 0 });
+        return;
+      }
+      e.hover = false;
+      this.status = `Endgame: descending at col ${sx} for ${w.name}`;
+      if (iy < 4 || Math.abs(dx) > 0.25) {
+        this.keys(s, { up: s.mode === 5 && s.fallspd > 6.5, left: dx < -0.15, right: dx > 0.15 });
+        return;
+      }
+      this.keys(s);
+      if (isOpen(m[ix][5])) return;
+      if (s.mode === 1 && s.digtimr === 0) this.tap(s, K.DOWN);
+      return;
+    }
+    // 3. Underground under volcano zone: dig straight to (w.x, w.y) and drill it directly!
+    e.hover = false;
+    e.raidSkyTicks = 0;
+    const raidLim = { hi: s.tempmax - 15, lo: s.tempmin, loTransit: s.tempmin };
+    const bail = s.fuel + s.battery < 400
+      || (s.drill < 100 && s.drillfix === 0)
+      || (s.hullmax - s.hull < 200 && s.hullfix === 0)
+      || (s.shield <= 2 && !s.shieldx)
+      || !this.safeAt(s, ix, iy, 400, raidLim);
+    if (bail) {
+      this.keys(s);
+      this.path = null;
+      if (s.tel2 > 0 && s.digtimr === 0) {
+        this.status = `Endgame: Teleporter 2 to Base 2 (raid bailout for ${w.name})`;
+        this.tap(s, K.W);
+      }
+      return;
+    }
+    const here = iy * 5000 + ix;
+    if (here === this.lastPos) this.still++;
+    else { this.still = 0; this.lastPos = here; }
+    if (this.still > 300) {
+      this.stats.stuck++;
+      this.still = 0;
+      this.path = null;
+      if (this.lastNext) this.avoid.set(this.lastNext.y * 5000 + this.lastNext.x, this.tickNo + 2500);
+      if (++e.raidStuck >= 6 && s.tel2 > 0) {
+        e.skipWeapons = e.skipWeapons ?? new Set();
+        e.skipWeapons.add(w.id);
+        this.tap(s, K.W);
+        return;
+      }
+    }
+    this.mountainMode = true;
+    this.raidMode = true;
+    this.noSurface = true;
+    this.maxRow = ROWS - 1;
+    try {
+      // Do not dodge surface meteors while shielded or near row 5 (would stall at row 5 holding Up!).
+      if (!s.shieldx && iy >= 8 && this.dodge(s)) return;
+      this.dodging = false;
+      if (!this.path || this.at >= this.path.length) {
+        this.stats.plans++;
+        const x0 = Math.max(3050, Math.min(ix, w.x) - 45);
+        const x1 = Math.min(3580, Math.max(ix, w.x) + 45);
+        this.win = { x0, x1, w: x1 - x0 + 1 };
+        this.prepare(s);
+        const n = this.win.w * ROWS;
+        const none = { dist: new Float64Array(n), energy: new Float64Array(n) };
+        const fwd = this.search(s, ix, iy, none, 1e8, { x: w.x, y: w.y }, raidLim);
+        if (fwd.best < 0 || fwd.best === this.idx(ix, iy)) {
+          // If unreachable from this shaft, teleport home (and skip after 2 failures).
+          e.raidFails = e.raidFails ?? {};
+          e.raidFails[w.id] = (e.raidFails[w.id] ?? 0) + 1;
+          if (e.raidFails[w.id] >= 2) {
+            e.skipWeapons = e.skipWeapons ?? new Set();
+            e.skipWeapons.add(w.id);
+          }
+          this.keys(s);
+          if (s.tel2 > 0) this.tap(s, K.W);
+          this.status = `Endgame: no path to ${w.name} — returning to Base 2`;
+          return;
+        }
+        this.path = this.route(fwd, fwd.best);
+        this.at = 1;
+        this.goal = `Endgame: raiding ${w.name} at (${w.x}, ${w.y})`;
+        this.status = this.goal;
+      }
+      this.follow(s);
+    } finally {
+      this.mountainMode = false;
+      this.raidMode = false;
+      this.noSurface = false;
+      this.maxRow = null;
+    }
+  }
+
+  /** Stage 1B: Tunnelling under Hill 3 (3,637..3,985 -> refuel at Base 2 -> 3,997 -> Base 3). */
+  hill3Tunnel(s) {
+    const e = this.exp2;
+    const ix = s.iposx;
+    const iy = s.iposy;
+    // Before the final push: stop at col 3,985 (short of 3,990 which destroys Base 2) or if the
+    // spell/fuel/drill runs low, and Teleporter 2 back to Base 2 to refuel, restock and save.
+    const h3Lim = { hi: s.tempmax - 15, lo: s.tempmin, loTransit: s.tempmin };
+    if (!e.finalPush && s.baseok[1]) {
+      const land = this.tunnel2Landing(s);
+      const doneStage = ix >= EXP2.stage - 3 && land !== null && land.x >= EXP2.stage - 6;
+      const why = doneStage ? 'staged before 3990'
+        : (s.shield <= 2 && !s.shieldx) ? 'low on shields'
+        : this.tunnelHome(s, h3Lim);
+      if (why) {
+        this.keys(s);
+        this.path = null;
+        if (s.tel2 > 0) {
+          this.status = `Endgame: Teleporter 2 to Base 2 (${why})`;
+          e.wantSave = true;
+          this.tap(s, K.W);
+        }
+        return;
+      }
+    }
+    // Stuck guard inside Hill 3.
+    const here3 = iy * 5000 + ix;
+    if (here3 === this.lastPos) this.still++;
+    else {
+      this.still = 0;
+      this.lastPos = here3;
+    }
+    if (this.still > 300) {
+      this.stats.stuck++;
+      this.still = 0;
+      this.path = null;
+      if (this.lastNext) this.avoid.set(this.lastNext.y * 5000 + this.lastNext.x, this.tickNo + 2000);
+    }
+    this.mountainMode = true;
+    // Stay in rows 5..14 under Hill 3: zero granite, marble, earthquakes, gas or nuclear bombs.
+    this.maxRow = Math.max(14, iy + 2);
+    try {
+      if (this.dodge(s)) return;
+      this.dodging = false;
+      if (!this.path || this.at >= this.path.length) {
+        this.stats.plans++;
+        const x0 = Math.max(EXP2.dig3 - 5, ix - 20);
+        const x1 = !e.finalPush ? Math.min(4999, EXP2.stage + 5)
+          : iy >= 5 ? EXP2.out3 + 1 : Math.min(4999, EXP2.base3 + 3);
+        this.win = { x0, x1, w: x1 - x0 + 1 };
+        this.prepare(s);
+        const n = this.win.w * ROWS;
+        const none = { dist: new Float64Array(n), energy: new Float64Array(n) };
+        const goal = !e.finalPush
+          ? { x: EXP2.stage, y: EXP2.row }
+          : (iy >= 5 ? { x: EXP2.out3, y: 4 } : { x: EXP2.base3, y: 4 });
+        const lim = { hi: s.tempmax - 12, lo: s.tempmin, loTransit: s.tempmin };
+        const fwd = this.search(s, ix, iy, none, 1e8, goal, lim);
+        if (fwd.best < 0 || fwd.best === this.idx(ix, iy)) {
+          this.status = 'Endgame: no way on under Hill 3';
+          this.wait = 120;
+          this.keys(s);
+          return;
+        }
+        this.path = this.route(fwd, fwd.best);
+        this.at = 1;
+        this.goal = `Endgame: tunnelling Hill 3 to column ${goal.x}`;
+        this.status = this.goal;
+      }
+      this.follow(s);
+    } finally {
+      this.mountainMode = false;
+      this.maxRow = null;
+    }
+  }
+
+  /**
+   * Stage 2 with Laser Cannon: stays on Row 5 (y = 5) from Base 3 (4,004) straight to Victory
+   * (4,980+, y = 4), cutting Obsidian Mass 1 and earth with the Laser Cannon, recharging battery
+   * infinitely from Row 6 Lava Rock via Tractor Beam + Lava Energy Converter, and gliding across
+   * the narrow top of the Magma Chimney (45 cols wide) on Row 5.
+   */
+  mountainLaser(s) {
+    const e = this.exp2;
+    const ix = s.iposx;
+    const iy = s.iposy;
+    const m = s.map;
+
+    // 1. Finish any active Laser Cannon charge/shot without moving (moving cancels s.mode === 1).
+    //    Once the final hit fires at lasertimr === 7 (lasertimr <= 6 while firing), the remaining
+    //    6 ticks deal zero hits and only burn 12 energy; tap Up for 1 tick to cut the dead tail!
+    if (s.cannonx) {
+      if (s.laser_bar && s.lasertimr >= (e.laserCharge ?? 48)) {
+        this.hold(s, K.D, false);
+      }
+      if (!s.laser_bar && s.lasertimr > 0 && s.lasertimr < 7) {
+        this.hold(s, K.D, false);
+        this.keys(s, { up: true });
+        this.status = 'Endgame: ending Laser Cannon cooldown';
+        return;
+      }
+      this.keys(s);
+      this.status = 'Endgame: firing Laser Cannon on row 5';
+      return;
+    }
+    this.hold(s, K.D, false);
+
+    // 2. Finish any active Tractor Beam battery charge from Lava Rock.
+    if (this.beam(s)) return;
+
+    // 3. Victory exit: east of col 4,980 with open sky on row 4, fly straight up whenever the tile
+    //    directly above is open (if solid, fall through to Step 5 to blast up!).
+    if (ix >= 4980 && isOpen(m[ix][4]) && isOpen(m[ix][iy - 1])) {
+      this.keys(s, { up: true });
+      this.status = 'Endgame: surfacing for Victory!';
+      return;
+    }
+
+    // 4. Just left Base 3 on row 4: if we already dug into the Mountain and returned to Base 3
+    //    to reset the clock to a fresh cold night, Teleporter 2 straight back into (s.xmax, j)!
+    //    Otherwise drive east to col 4,004 (past Base 3 nodig) and dig down to row 5.
+    if (iy <= 4 && ix <= 4005) {
+      let tel2Row = -1;
+      if (s.xmax >= 4020 && s.tel2 > 0) {
+        for (let j = 5; j <= 12; j++) {
+          if (m[s.xmax][j] === SPACE) { tel2Row = j; break; }
+        }
+      }
+      if (tel2Row >= 5 && s.digtimr === 0) {
+        this.keys(s);
+        if (s.flame) this.tap(s, K.SHIFT);
+        else this.tap(s, K.W);
+        this.status = `Endgame: Teleporter 2 back to Mountain (${s.xmax}, ${tel2Row})`;
+        return;
+      }
+      const tx = 4004;
+      if (ix < tx || Math.abs(s.posx - tx) > 0.25) {
+        this.keys(s, { right: s.posx < tx, left: s.posx > tx + 0.25, up: isOpen(m[ix][5]) });
+        this.status = 'Endgame: to Mountain row 5 entrance';
+        return;
+      }
+      this.keys(s);
+      if (isOpen(m[ix][5])) return;
+      if (s.mode === 1 && s.digtimr === 0) this.tap(s, K.DOWN);
+      this.status = 'Endgame: entering Mountain row 5';
+      return;
+    }
+
+    // 4b. Row-4 ceiling-blast bridge inside the Mountain (col 4,006..4,975):
+    //     Firing Dynamite from (ix, 4) clears (ix + 1, 5) WITHOUT touching row 6 (dy = +2),
+    //     leaving (ix + 1, 6) 100% solid floor so we drop right back onto Row 5 with solid footing!
+    if (iy === 4 && ix > 4005 && ix < EXP2.winX - 4) {
+      const w5 = m[ix + 1][5];
+      if (!isOpen(w5) && w5 !== 33 && s.dyn > 0 && this.noNuke(s, ix, iy, 1)) {
+        this.keys(s, { up: isOpen(m[ix][5]) && s.posy > 4.05 });
+        if (!s.expls && s.digtimr === 0) this.tap(s, K.Z);
+        this.status = `Endgame: ceiling-blasting col ${ix + 1}, row 5 from row 4`;
+        return;
+      }
+      // Once (ix + 1, 5) is open (or Obsidian), fly east/drop back onto Row 5!
+      this.keys(s, { right: isOpen(m[ix + 1][4]) || isOpen(m[ix + 1][5]) });
+      this.status = `Endgame: dropping onto solid Row 5 at col ${ix + 1}`;
+      return;
+    }
+
+    // 5. If below row 5, only return up automatically when the tile above is ALREADY open AND NOT
+    //    magma (free & dry), not under a Row-4 horizontal magma vein, and won't trap us under
+    //    Obsidian over a hole — OR when near Victory exit.
+    if (iy <= 5) e.dropUntilX = undefined;
+    const climbObsTrap = iy > 5 && ix + 1 < 5000 && m[ix + 1][iy - 1] === 33 && isOpen(m[ix][iy]) && isOpen(m[ix + 1][iy]);
+    const row4MagmaAbove = iy === 6 && (s.mapmode[ix][4] === MAGMA
+      || s.mapmode[Math.min(4999, ix + 1)][4] === MAGMA
+      || s.mapmode[Math.min(4999, ix + 2)][4] === MAGMA);
+    if (iy > 5 && ix >= (e.dropUntilX ?? 0) && !climbObsTrap && !row4MagmaAbove) {
+      if (isOpen(m[ix][iy - 1]) && s.mapmode[ix][iy - 1] !== MAGMA) {
+        this.keys(s, { up: true });
+        this.status = `Endgame: returning to row ${iy - 1}`;
+        return;
+      }
+      // Blast back up from Row 6+ onto clean Row 5 with 1 Dynamite ONLY when we have ample
+      // Dynamite (> 20) and solid floor ahead on iy (so climbing up doesn't drop us into a gap!).
+      const above = m[ix][iy - 1];
+      const explReady = this.tickNo - (e.lastExplTick ?? -99) >= 5;
+      if (m[ix][iy] === SPACE && above < 75 && above !== 33 && above !== 30
+          && !isOpen(m[Math.min(4999, ix + 1)][iy])
+          && s.dyn > 20 && explReady && s.digtimr === 0 && this.noNuke(s, ix, iy, 1)) {
+        let upMagma = false;
+        for (let dx = -2; dx <= 2 && !upMagma; dx++) {
+          for (let dy = -2; dy <= 0; dy++) {
+            const xx = ix + dx, yy = iy + dy;
+            if (xx >= 0 && xx < 5000 && yy >= 4 && yy < ROWS && s.mapmode[xx][yy] === MAGMA) {
+              upMagma = true;
+              break;
+            }
+          }
+        }
+        if (!upMagma) {
+          e.lastExplTick = this.tickNo;
+          this.keys(s, { up: isOpen(m[ix][iy + 1]) && s.posy > iy + 0.05 });
+          this.tap(s, K.Z);
+          this.status = `Endgame: blasting back up to row ${iy - 1}`;
+          return;
+        }
+      }
+      if (ix >= 4980 && isOpen(m[ix][4])) {
+        if (above !== 33 && explReady && s.digtimr === 0) {
+          if (above !== 30 && s.dyn > 0 && this.noNuke(s, ix, iy, 1)) {
+            e.lastExplTick = this.tickNo;
+            this.keys(s, { up: true });
+            this.tap(s, K.Z);
+            this.status = `Endgame: blasting up to Victory exit`;
+            return;
+          }
+          if (s.tnt > 0 && this.noNuke(s, ix, iy, 2)) {
+            e.lastExplTick = this.tickNo;
+            this.keys(s, { up: true });
+            this.tap(s, K.X);
+            this.status = `Endgame: TNT up to Victory exit`;
+            return;
+          }
+        }
+      }
+    }
+
+    // 5b. Dodge LONG Row-4 horizontal magma veins (>= 5 cols wide, which would pour down onto Row 5
+    //     for 5+ tiles and cannot be sealed!): drop 1 row to Row 6 ONLY if Row 6 ahead is not itself
+    //     a magma lake, so solid Row 5 shields us 100% dry!
+    if (iy === 5 && m[ix][5] === SPACE && ix >= 4008 && ix < 4695) {
+      let row4VeinAhead = false;
+      for (let dx = 1; dx <= 3 && ix + dx + 4 < 5000; dx++) {
+        if (s.mapmode[ix + dx][4] === MAGMA
+            && s.mapmode[ix + dx + 1][4] === MAGMA
+            && s.mapmode[ix + dx + 2][4] === MAGMA
+            && s.mapmode[ix + dx + 3][4] === MAGMA
+            && s.mapmode[ix + dx + 4][4] === MAGMA) {
+          // Verify Row 6 under the vein isn't already flooded with magma.
+          let r6Mag = 0;
+          for (let k = 1; k <= 4; k++) if (s.mapmode[ix + dx + k][6] === MAGMA) r6Mag++;
+          if (r6Mag <= 1) row4VeinAhead = true;
+          break;
+        }
+      }
+      const canDropAt = (x) => s.mapmode[x][6] !== MAGMA && m[x][6] !== 33
+        && (isOpen(m[x][6]) || s.drill >= 200 || (m[x][6] !== 29 && m[x][6] !== 30));
+      if (row4VeinAhead || e.dropAtX !== undefined) {
+        if (e.dropAtX === undefined) {
+          for (let x = ix; x >= Math.max(4005, ix - 14); x--) {
+            if (x < ix && m[x][5] !== SPACE) break;
+            if (canDropAt(x)) { e.dropAtX = x; break; }
+          }
+        }
+        if (e.dropAtX !== undefined) {
+          if (ix === e.dropAtX) {
+            if (!canDropAt(ix)) {
+              e.dropAtX = undefined;
+            } else if (isOpen(m[ix][6])) {
+              e.dropAtX = undefined;
+              e.dropUntilX = ix + 4;
+              this.keys(s);
+              this.status = `Endgame: dropping to row 6 under Row-4 magma vein`;
+              return;
+            } else {
+              this.keys(s);
+              if (s.mode === 1 && s.digtimr === 0) {
+                e.dropAtX = undefined;
+                e.dropUntilX = ix + 4;
+                this.tap(s, K.DOWN);
+              }
+              this.status = `Endgame: drilling to row 6 under Row-4 magma vein`;
+              return;
+            }
+          } else if (ix > e.dropAtX && m[ix - 1][5] === SPACE) {
+            const air = isOpen(m[ix][6]);
+            this.keys(s, { up: air && s.posy > 5.05, left: true });
+            this.status = `Endgame: backing up to col ${e.dropAtX} to duck Row-4 magma vein`;
+            return;
+          } else {
+            e.dropAtX = undefined;
+          }
+        }
+      }
+    } else if (iy !== 5) {
+      e.dropAtX = undefined;
+    }
+
+    // 6. On our current Laser Highway row (rows 5..12): recharge battery from the nearest dry Lava Rock (31) behind us!
+    let walkBackLR = -1;
+    if (iy >= 5 && iy <= 12 && s.converter && s.tractor === 1) {
+      let lrX = -1;
+      for (let x = ix; x >= 4004; x--) {
+        if (!isOpen(m[x][iy]) || (x < ix && s.mapmode[x][iy] === MAGMA)) break;
+        if (m[x][iy + 1] === 31 && s.mapmode[x][iy] !== MAGMA) {
+          lrX = x;
+          break;
+        }
+      }
+      walkBackLR = lrX;
+      const batGoal = s.batmax - 100;
+      const inObsZone = ix >= 4095 && ix <= 4275;
+      const batTrigger = inObsZone ? Math.min(s.batmax * 0.65, s.batmax - 400) : Math.min(600, s.batmax * 0.45);
+      // Standing directly on a dry Lava Rock: always top off battery (zero walk cost!) so we never
+      // walk past our last Lava Rock before an Obsidian stretch or magma vein with half battery.
+      const onLavaRock = lrX === ix && s.battery < batGoal - 250;
+      // Before crossing a magma vein inside Obsidian Mass 1 (4,095..4,270) whose Ice Bomb seal will
+      // cut off our access to Lava Rocks behind us, walk back and top off battery to 100% first!
+      let veinSoon = false;
+      if (inObsZone && lrX >= 0 && ix - lrX <= 120 && s.mapmode[ix][iy] !== MAGMA && s.battery < batGoal - 200) {
+        for (let dx = 1; dx <= 6 && ix + dx < 5000; dx++) {
+          if (s.mapmode[ix + dx][iy] === MAGMA) { veinSoon = true; break; }
+        }
+      }
+      if (s.battery >= batGoal || lrX < 0) e.recharging = false;
+      else if (onLavaRock || (s.battery < batTrigger && (ix - lrX <= 220 || s.fuel < 2500)) || veinSoon) e.recharging = true;
+      if (e.recharging) {
+        if (ix === lrX && Math.abs(s.posx - lrX) <= 0.25 && s.mode === 1) {
+          this.keys(s);
+          this.beam(s);
+          return;
+        }
+        const air = isOpen(m[ix][iy + 1]);
+        this.keys(s, {
+          up: air && s.posy > iy + 0.05,
+          left: s.posx > lrX + 0.12,
+          right: s.posx < lrX - 0.12,
+        });
+        this.status = `Endgame: back to lava rock at col ${lrX} to recharge`;
+        return;
+      }
+    }
+
+    // 6a. Smart Nanobots Night Healing + Base 3 Teleporter-2 Night Reset:
+    //     When Hull Repairs are spent and we stand dry on solid ground, let Nanobots (1 HP / 40 ticks)
+    //     restore hull all the way down to ~120 HP (1,880 HP headroom = TWO full non-Obsidian veins
+    //     soaked for ZERO Shields!). While holding >= 2 Teleporter 2s and Base 3 intact, we can keep
+    //     healing dry right through morning warmth up to tempmax - 180 F, then teleport to Base 3
+    //     to pick a fresh cold night (6:20) and teleport straight back into (s.xmax, iy) with full
+    //     hull AND full 15-tick Ice Bomb radius!
+    if (s.nanobots && s.hullfix === 0 && m[ix][iy] === SPACE && !s.shieldx && s.mode === 1
+        && !isOpen(m[ix][iy + 1]) && ix >= 4120 && ix < EXP2.winX - 5
+        && !(ix < 4300 && walkBackLR < 0)) {
+      let tel2Land = -1;
+      if (s.tel2 >= 2 && s.baseok[2] && s.xmax >= 4250) {
+        for (let j = 5; j <= 12; j++) {
+          if (m[s.xmax][j] === SPACE) { tel2Land = j; break; }
+        }
+      }
+      const canNightReset = tel2Land === iy && s.digtimr === 0 && s.fuel > 750;
+      const postChimneyLow = ix >= 4748 && s.shield <= 2;
+      const travelTempCap = canNightReset ? 60 : (postChimneyLow ? 420 : (ix >= 4645 && s.shield <= 2 ? 280 : 100));
+      let coolMins = 0;
+      for (let dm = 5; dm <= 300; dm += 5) {
+        const hrs = clockAt(s, dm * TICKS_PER_MIN).hrs;
+        const hrsNext = clockAt(s, (dm + 5) * TICKS_PER_MIN).hrs;
+        const t = tempAt(hrs, EXP2.winX, 5) + 100;
+        const tNext = tempAt(hrsNext, EXP2.winX, 5) + 100;
+        if (t > travelTempCap && tNext > t) break;
+        coolMins = dm;
+      }
+      const obsLeft = ix < 4300 ? Math.max(0, 4290 - ix) : 0;
+      const rockLeft = Math.max(0, EXP2.winX - Math.max(ix, 4290));
+      const estMinsLeft = Math.ceil((obsLeft * 95 + rockLeft * 18 + 1500) / TICKS_PER_MIN);
+      const nearChimney = ix >= 4645 && ix < 4702 && s.shield <= 10;
+      const needHeal = s.shield < 14 || nearChimney || postChimneyLow;
+      const healTarget = (nearChimney || postChimneyLow || canNightReset) ? 120 : Math.max(200, s.hullmax - 1220);
+      const healStart = postChimneyLow ? 450 : (nearChimney ? 350 : s.hullmax - 920);
+      const fuelOk = s.fuel > (nearChimney || postChimneyLow ? 500 : 1000) || (walkBackLR >= 0 && s.fuel > 500);
+      const tNext10 = tempAt(clockAt(s, 10 * TICKS_PER_MIN).hrs, ix, iy) + 100;
+      const safeToWaitHot = s.radf >= 0.05
+        ? (s.temp <= 45 && tNext10 <= 50)
+        : (s.temp <= 120 && tNext10 <= 140);
+      // Trigger a Base 3 Night Reset if:
+      //  - we are getting hot while dry-healing (safeToWaitHot became false), OR
+      //  - we finished healing (or are approaching the Chimney/endgame) and morning warmth is too
+      //    close for a full 15-tick Ice Bomb run to Victory!
+      if (canNightReset && (!safeToWaitHot || (s.hull <= healTarget && coolMins <= estMinsLeft + 10)
+          || (!e.nanoHeal && coolMins <= estMinsLeft + 10 && (s.shield <= 10 || s.hull >= 400)))) {
+        e.nanoHeal = false;
+        this.keys(s);
+        this.tap(s, K.W);
+        this.status = `Endgame: Teleporter 2 to Base 3 for fresh cold night (col ${s.xmax})`;
+        return;
+      }
+      if (!needHeal || !fuelOk || s.hull <= healTarget
+          || (!canNightReset && coolMins <= estMinsLeft + 8)
+          || (canNightReset && !safeToWaitHot)) {
+        e.nanoHeal = false;
+      } else if (s.hull >= healStart && (canNightReset ? safeToWaitHot : coolMins > estMinsLeft + 18)) {
+        e.nanoHeal = true;
+      }
+      if (e.nanoHeal) {
+        this.keys(s);
+        this.status = `Endgame: Nanobots healing hull (${Math.round(s.hull)}/${s.hullmax})`;
+        return;
+      }
+    } else {
+      e.nanoHeal = false;
+    }
+
+    // 6b. If backing up to a solid Row-5 tile behind us to laser an Obsidian wall over a hole:
+    if (e.backupToX !== undefined) {
+      if (ix <= e.backupToX && !isOpen(m[ix][iy + 1])) {
+        e.backupToX = undefined;
+      } else if (ix < e.backupToX || !isOpen(m[ix - 1]?.[iy])) {
+        e.backupToX = undefined;
+      } else {
+        const air = isOpen(m[ix][iy + 1]);
+        this.keys(s, { up: air && s.posy > iy + 0.05, left: true });
+        this.status = `Endgame: backing up to col ${e.backupToX} to laser`;
+        return;
+      }
+    }
+
+    // 7. Find the first solid tile east of us on our current row iy.
+    let wx = EXP2.winX;
+    for (let x = ix + 1; x <= EXP2.winX; x++) {
+      if (!isOpen(m[x][iy])) {
+        wx = x;
+        break;
+      }
+    }
+    const wall = wx < EXP2.winX && !isOpen(m[wx][iy]);
+    const dist = wx - ix;
+    const onFloor = s.mode === 1 && !isOpen(m[ix][iy + 1]);
+    if (onFloor) e.gapBlasts = 0;
+
+    // Check how far ahead the next solid footing on row iy + 1 is.
+    let nextFloorX = EXP2.winX;
+    for (let x = ix + 1; x <= EXP2.winX; x++) {
+      if (!isOpen(m[x][iy + 1])) {
+        nextFloorX = x;
+        break;
+      }
+    }
+    const floorAhead = nextFloorX < wx;
+    const longObsGap = nextFloorX - ix > 10 && wall && m[wx][iy] === 33;
+
+    // 7b. (Disabled: every Ice Bomb is precious for magma airlocks; pre-freezing static magma
+    //     ahead wastes 1..4 Ice Bombs that are needed past the Magma Chimney!)
+
+    // 8. If standing on solid ground and a wall is in Laser Cannon range (wx < s.framex + 24) with
+    //    either dist === 1, OR standing in magma facing Obsidian within 4 tiles, OR no solid
+    //    footing ahead (and not Obsidian over a >10-col hole): shoot the Laser!
+    //    Allow shooting a wall with magma behind it when !floorAhead (better to laser from dry
+    //    solid floor behind a gap and keep Row 6 intact than to blast a Dynamite domino chain!).
+    const magmaBehindFarWall = dist > 1 && floorAhead && wx + 1 < 5000
+      && (s.mapmode[wx + 1][iy] === MAGMA || (iy === 5 && s.mapmode[wx][4] === MAGMA));
+    const safeShot = wall && wx < Math.min(5000, s.framex + 24) && m[wx][iy] < 75
+      && !(m[wx][iy] >= 51 && m[wx][iy] <= 53) && !magmaBehindFarWall;
+    const obsInMagmaShot = s.mapmode[ix][iy] === MAGMA && wall && m[wx][iy] === 33
+      && ((dist <= 3 && m[wx - 1][iy] >= 75 && m[wx - 1][iy] <= 78)
+        || (dist <= 4 && s.mapmode[wx][iy] === 0 && wx - 2 >= 0 && m[wx - 2][iy] >= 75 && m[wx - 2][iy] <= 78));
+
+    // 8a. Energy-short Obsidian TNT assist: if trapped east of a magma seal inside Obsidian Mass 1
+    //     with NO walk-back Lava Rock and not enough total energy to reach the next Row-(iy+1) Lava
+    //     Rock via Laser Cannon alone, spend surplus TNT against Row-5 Obsidian (0 energy, 20% break
+    //     per tile in 5x5) so we save energy to reach the next Lava Rock.
+    if (wall && dist === 1 && m[wx][iy] === 33 && walkBackLR < 0
+        && ix >= 4115 && ix <= 4270 && s.mapmode[ix][iy] !== MAGMA && s.tnt > 0
+        && this.tickNo - (e.lastExplTick ?? -99) >= 5 && s.digtimr === 0 && this.noNuke(s, ix, iy, 2)) {
+      let obsAhead = 0;
+      for (let x = Math.min(wx, 4300); x <= 4300; x++) {
+        if (m[x][iy + 1] === 31) break;
+        if (m[x][iy] === 33) obsAhead++;
+      }
+      if (s.fuel + s.battery < obsAhead * 145 + 600) {
+        let tntMagma = false;
+        for (let dx = -3; dx <= 3 && !tntMagma; dx++) {
+          for (let dy = -2; dy <= 2; dy++) {
+            const xx = ix + dx, yy = iy + dy;
+            if (xx >= 0 && xx < 5000 && yy >= 4 && yy < ROWS && s.mapmode[xx][yy] === MAGMA) {
+              tntMagma = true;
+              break;
+            }
+          }
+        }
+        if (!tntMagma) {
+          e.lastExplTick = this.tickNo;
+          const hover = isOpen(m[ix][iy + 1]) && s.posy > iy + 0.05;
+          this.keys(s, { up: hover });
+          this.tap(s, K.X);
+          this.status = `Endgame: TNT conserving energy on obsidian at col ${wx}`;
+          return;
+        }
+      }
+    }
+
+    // 8b. No-Ice-Bomb Magma Sprint: if we are out of Ice Bombs (cannot seal behind us anyway)
+    //     and standing in magma against non-Obsidian rock, blast with TNT (2 tiles / 1 tick) or
+    //     Dynamite (1 tile / 1 tick) — 2x faster than Laser Cannon! Reserve iy-5 explosives if
+    //     already on Row 6+ near Victory so we can blast straight up into Row 4.
+    const climbReserve = iy > 5 && ix >= 4960 ? Math.min(3, iy - 5) : 0;
+    if (s.iceb === 0 && s.mapmode[ix][iy] === MAGMA && wall && dist === 1 && m[wx][iy] !== 33
+        && this.tickNo - (e.lastExplTick ?? -99) >= 5 && s.digtimr === 0) {
+      const hover = isOpen(m[ix][iy + 1]) && s.posy > iy + 0.05;
+      if (s.tnt > climbReserve && this.noNuke(s, ix, iy, 2)) {
+        e.lastExplTick = this.tickNo;
+        this.keys(s, { up: hover });
+        this.tap(s, K.X);
+        this.status = `Endgame: TNT sprinting through magma at col ${wx}`;
+        return;
+      }
+      if (s.dyn > climbReserve && m[wx][iy] !== 30 && this.noNuke(s, ix, iy, 1)) {
+        e.lastExplTick = this.tickNo;
+        this.keys(s, { up: hover });
+        this.tap(s, K.Z);
+        this.status = `Endgame: dynamite sprinting through magma at col ${wx}`;
+        return;
+      }
+    }
+
+    if (onFloor && safeShot && (dist === 1 || obsInMagmaShot || (!floorAhead && !longObsGap))) {
+      const v = m[wx][iy];
+      // If we just sealed magma behind us with an Ice Bomb (solid tile at ix - 1 while standing in
+      // static magma), only open 1 tile ahead so stepping onto ix + 1 puts the solid plug at dx=-2
+      // and solid rock at dx=+2, letting 1 Dynamite vaporize our puddle 100% dry!
+      const oneStepSeal = s.map[ix][iy] === MAGMA && ix > 0 && !isOpen(m[ix - 1][iy]) && dist === 1;
+      // If standing in magma next to non-Obsidian rock WITH solid floor on the next tile, open 1
+      // tile fast (9 ticks) so we clear the vein and seal behind us in a single Shield! If there is
+      // an open hole ahead (!floorAhead), blast all tiles up to the next solid footing in 1 shot.
+      const inMagmaFast = s.mapmode[ix][iy] === MAGMA && v !== 33 && floorAhead;
+      let needHits;
+      // Pre-Vein Dry Laser Piercing: the Laser beam passes straight through magma (75..79)!
+      // When standing DRY right against a 1-tile wall holding back a flowing magma vein (75..78):
+      //  - Obsidian wall: pre-weaken to mapmode=0 while DRY, then fire a dry-charged 6-hit shot
+      //    whose 1st hit opens the wall and hits 2..6 immediately weaken the Obsidian past the vein!
+      //  - Normal rock wall: fire a dry-charged multi-hit shot that breaks the near wall AND up to
+      //    2 non-obsidian tiles past the vein in a single burst (16 ticks of magma instead of 90)!
+      const dryAtVein = s.mapmode[ix][iy] !== MAGMA && (dist === 1 || !floorAhead) && wx + 1 < 5000
+        && m[wx + 1][iy] >= 75 && m[wx + 1][iy] <= 78;
+      if (v === 33) {
+        if (dryAtVein && s.mapmode[wx][iy] > 0) {
+          needHits = s.mapmode[wx][iy];
+        } else if (dryAtVein && s.mapmode[wx][iy] === 0 && wx + 2 < 5000 && m[wx + 2][iy] === 33) {
+          needHits = 6;
+        } else if (s.mapmode[ix][iy] === MAGMA && s.mapmode[wx][iy] === 0 && wx + 1 < 5000 && m[wx + 1][iy] === 33) {
+          needHits = 6;
+        } else {
+          needHits = s.mapmode[wx][iy] + 1;
+        }
+      } else if (dryAtVein) {
+        // Count near wall (1) + up to 2 safe non-obsidian tiles past the flowing vein(s).
+        needHits = 1;
+        let past = 0;
+        let vx = wx + 1;
+        while (vx < EXP2.winX && m[vx][iy] >= 75 && m[vx][iy] <= 78) vx++;
+        for (let k = 0; k < 2 && vx + k < EXP2.winX; k++) {
+          const tv = m[vx + k][iy];
+          if (tv >= 75 || tv === 33 || (tv >= 51 && tv <= 53)) break;
+          if (iy === 5 && s.mapmode[vx + k][4] === MAGMA) break;
+          past++;
+        }
+        needHits += past;
+      } else if (oneStepSeal || inMagmaFast) {
+        needHits = 1;
+      } else {
+        // Count how many consecutive non-obsidian, non-bomb tiles we can safely blast without
+        // puncturing a magma vein (75..79) or a Row-4 horizontal magma ceiling from afar!
+        const maxHits = s.mapmode[ix][iy] === MAGMA && !floorAhead
+          ? Math.min(6, Math.max(1, nextFloorX - wx + 1))
+          : 6;
+        needHits = 0;
+        for (let k = 0; k < maxHits && wx + k < EXP2.winX; k++) {
+          const tx = wx + k;
+          const tv = m[tx][iy];
+          if (tv >= 75) break;
+          if (tv === 33 || (tv >= 51 && tv <= 53)) break;
+          if (k > 0 && iy === 5 && s.mapmode[tx][4] === MAGMA) break;
+          // Stop 1 tile short of any magma vein so we stay 100% dry until right next to it
+          // (where Step 7b can pre-freeze static magma through the wall!).
+          if (k > 0 && tx + 1 < 5000 && s.mapmode[tx + 1][iy] === MAGMA) break;
+          needHits++;
+        }
+        if (needHits === 0) needHits = 1;
+      }
+      const charge = Math.min(48, Math.max(8, needHits * 8));
+      const energyNeed = charge * 3;
+      if (s.battery + s.fuel > energyNeed + 150) {
+        if (!s.right_side) {
+          this.keys(s);
+          this.tap(s, K.RIGHT);
+          return;
+        }
+        e.laserCharge = charge;
+        this.keys(s);
+        this.hold(s, K.D, true);
+        this.status = `Endgame: lasering ${v === 33 ? 'obsidian' : 'rock'} at col ${wx}, row ${iy}`;
+        return;
+      }
+      if (dist === 1 && v !== 33 && s.digtimr === 0) {
+        if (!s.right_side) {
+          this.keys(s);
+          this.tap(s, K.RIGHT);
+          return;
+        }
+        this.keys(s);
+        this.tap(s, K.SPACE);
+        this.status = `Endgame: drilling row ${iy} at col ${wx}`;
+        return;
+      }
+    }
+
+    // 9. Standing over solid floor against a wall but still airborne: release keys 1 tick to land.
+    if (!isOpen(m[ix][iy + 1]) && wall && dist === 1 && s.mode !== 1) {
+      this.keys(s);
+      return;
+    }
+
+    // 9b. Hovering over a genuinely open hole right against a solid wall:
+    if (isOpen(m[ix][iy + 1]) && wall && dist === 1) {
+      const hover = isOpen(m[ix][iy + 1]) && s.posy > iy + 0.05;
+      // First check if there is DRY solid floor behind us within Laser Cannon range (wx - 13 .. ix - 1)
+      // AND we aren't facing Obsidian over a huge (>10 col) open channel! Never back up into magma!
+      // Backing up to Laser preserves Row 6 floor 100% intact (preventing 25-Dynamite domino chains!).
+      let bx = -1;
+      if (!longObsGap) {
+        for (let x = ix - 1; x >= Math.max(4004, wx - 13); x--) {
+          if (!isOpen(m[x][iy]) || s.mapmode[x][iy] === MAGMA) break;
+          if (!isOpen(m[x][iy + 1])) { bx = x; break; }
+        }
+      }
+      if (bx >= 0 && (m[wx][iy] !== 33 || nextFloorX - bx <= 10)) {
+        e.backupToX = bx;
+        this.keys(s, { up: hover, left: true });
+        this.status = `Endgame: backing up to col ${bx} to laser`;
+        return;
+      }
+      // If hovering over an open hole right next to a wall:
+      // 1) Over magma footing: freeze row iy+1 when facing Obsidian (33), after >= 5 consecutive
+      //    gap blasts (prevents burning all Dynamite + TNT in a domino chain while reserving 6+
+      //    Ice Bombs for airlocks), OR if out of Dynamite and TNT (never hover forever!).
+      const gapChain = (e.gapBlasts ?? 0);
+      if (m[ix][iy + 1] === MAGMA && (m[wx][iy] === 33 || (gapChain >= 5 && s.iceb > 7) || (s.dyn === 0 && s.tnt === 0))
+          && s.iceb > 0 && !s.ibomb && s.fuel + s.battery >= 100) {
+        this.keys(s, { up: hover });
+        this.tap(s, K.D2);
+        e.gapBlasts = 0;
+        this.status = `Endgame: freezing magma footing on row ${iy + 1}`;
+        return;
+      }
+      // 2) Limit consecutive wall-over-gap Dynamites to 2 on Row 5 (never burn 30 Dynamite in a domino
+      //    chain!): after 2 in a row (or when already on Row 6+), drop 1 row ONLY onto DRY SPACE with
+      //    solid floor below (never jump out of dry Row 5 into Row-6 magma!).
+      if ((iy > 5 || gapChain >= 2 || s.dyn <= 15) && m[ix][iy + 1] === SPACE && iy < 10 && !isOpen(m[ix][iy + 2])) {
+        e.dropUntilX = Math.max(e.dropUntilX ?? 0, ix + 1);
+        e.gapBlasts = 0;
+        this.keys(s);
+        this.status = `Endgame: dropping to floor at col ${ix}, row ${iy + 1}`;
+        return;
+      }
+      const explReady = this.tickNo - (e.lastExplTick ?? -99) >= 5;
+      // Preserve last 8 Dynamites for magma airlocks; use our 30 TNT for wall-over-gap blasts once dyn <= 8!
+      if (m[wx][iy] !== 33 && s.dyn > 8 && this.noNuke(s, ix, iy, 1)) {
+        this.keys(s, { up: hover });
+        if (explReady && s.digtimr === 0) {
+          e.lastExplTick = this.tickNo;
+          this.tap(s, K.Z);
+          e.gapBlasts = gapChain + 1;
+        }
+        this.status = `Endgame: blasting row ${iy} wall over gap`;
+        return;
+      }
+      if (m[wx][iy] !== 33 && s.tnt > climbReserve && this.noNuke(s, ix, iy, 2)) {
+        this.keys(s, { up: hover });
+        if (explReady && s.digtimr === 0) {
+          e.lastExplTick = this.tickNo;
+          this.tap(s, K.X);
+          e.gapBlasts = gapChain + 1;
+        }
+        this.status = `Endgame: TNT blasting row ${iy} wall over gap`;
+        return;
+      }
+      if (m[wx][iy] !== 33 && s.dyn > climbReserve && this.noNuke(s, ix, iy, 1)) {
+        this.keys(s, { up: hover });
+        if (explReady && s.digtimr === 0) {
+          e.lastExplTick = this.tickNo;
+          this.tap(s, K.Z);
+          e.gapBlasts = gapChain + 1;
+        }
+        this.status = `Endgame: blasting row ${iy} wall over gap`;
+        return;
+      }
+      // Genuine long non-freezable gap under Obsidian, OR out of Dynamite & TNT over any open hole:
+      // drop down 1 tile into the open hole beneath us so we land on solid floor and keep moving!
+      if ((m[wx][iy] === 33 || (s.dyn === 0 && s.tnt === 0)) && isOpen(m[ix][iy + 1]) && iy < 95) {
+        e.dropUntilX = Math.max(e.dropUntilX ?? 0, ix + 2);
+        this.keys(s);
+        this.status = `Endgame: dropping at col ${ix} to row ${iy + 1}`;
+        return;
+      }
+    }
+
+    // 10. Advance east along row iy (settling onto solid floor first if we should shoot from here).
+    if (!isOpen(m[ix][iy + 1]) && safeShot && !floorAhead && s.mode !== 1) {
+      this.keys(s);
+      return;
+    }
+    const air = isOpen(m[ix][iy + 1]);
+    this.keys(s, { up: air && s.posy > iy + 0.05, right: true });
+    this.status = `Endgame: Row ${iy} Laser Highway (col ${ix} -> ${EXP2.winX})`;
+  }
+
+  /** Stage 2: Base 3 (4,000) through the Mountain (4,017..4,985) to Victory at col 4,980+. */
+  mountain(s) {
+    if (s.cannon) {
+      this.mountainLaser(s);
+      return;
+    }
+    const ix = s.iposx;
+    const iy = s.iposy;
+    // Stuck guard inside the Mountain.
+    const here = iy * 5000 + ix;
+    if (here === this.lastPos) this.still++;
+    else {
+      this.still = 0;
+      this.lastPos = here;
+    }
+    if (this.still > 400) {
+      this.stats.stuck++;
+      this.still = 0;
+      this.path = null;
+      if (this.lastNext) this.avoid.set(this.lastNext.y * 5000 + this.lastNext.x, this.tickNo + 2000);
+    }
+
+    this.mountainMode = true;
+    const inDrop = ix < 4025 && iy < 26;
+    this.fastDrop = inDrop;
+    // Drop straight through rows 6..24 magma in cols 4,004..4,018 (only 2-3 Shields), then run
+    // one global Dijkstra to Victory (4,985, 4) capped above Obsidian Mass 2 (rows 60..99).
+    this.maxRow = inDrop ? 27 : Math.max(65, iy + 2);
+    try {
+      if (this.dodge(s)) return;
+      this.dodging = false;
+      if (!this.path || this.at >= this.path.length) {
+        this.stats.plans++;
+        const x0 = Math.max(EXP2.base3, ix - 20);
+        const x1 = inDrop ? 4020 : 4992;
+        this.win = { x0, x1, w: x1 - x0 + 1 };
+        this.prepare(s);
+        const n = this.win.w * ROWS;
+        const none = { dist: new Float64Array(n), energy: new Float64Array(n) };
+        const goal = inDrop
+          ? { test: (ux, uy) => uy >= 26 && ux >= 4004 && ux <= 4018 }
+          : { x: EXP2.winX, y: 4 };
+        const lim = { hi: s.tempmax - 12, lo: s.tempmin, loTransit: s.tempmin };
+        let fwd = this.search(s, ix, iy, none, 1e8, goal, lim);
+        if (!inDrop && (fwd.best < 0 || fwd.best === this.idx(ix, iy))) {
+          this.maxRow = 96;
+          fwd = this.search(s, ix, iy, none, 1e8, goal, lim);
+        }
+        if (fwd.best < 0 || fwd.best === this.idx(ix, iy)) {
+          this.status = 'Endgame: waiting for a safe route in the Mountain';
+          this.wait = 120;
+          this.keys(s);
+          return;
+        }
+        this.path = this.route(fwd, fwd.best);
+        this.at = 1;
+        this.goal = inDrop ? 'Endgame: Mountain to below magma layer (row 26)'
+          : 'Endgame: Mountain to Victory at column 4985, 0 ft';
+        this.status = this.goal;
+      }
+      this.follow(s);
+    } finally {
+      this.mountainMode = false;
+      this.fastDrop = false;
+      this.maxRow = null;
+    }
   }
 
   // ---- the base ----------------------------------------------------------------------------------
@@ -2511,8 +4333,14 @@ class Autopilot {
       this.status = 'Stalled in the base';
       return;
     }
-    if (s.baseidx >= 2) {
-      // The last two bases: nothing to buy.
+    if (s.baseidx === 2) {
+      // The abandoned base (col 4,000): save once if safe, then leave for the Mountain.
+      if (v.step === 'update') {
+        v.step = !this.savedBase3 && s.saves > 0 && s.saveok && this.loadSafe(s) ? 'save' : 'leave';
+        if (v.step === 'save') this.savedBase3 = true;
+      }
+    } else if (s.baseidx >= 3) {
+      // The last base: nothing to buy.
       v.step = 'leave';
     }
     switch (v.step) {
@@ -2532,7 +4360,7 @@ class Autopilot {
         return;
       }
       case 'buy': {
-        const want = this.nextBuy(s) ?? this.expKit(s);
+        const want = this.nextBuy(s) ?? this.expKit(s) ?? this.exp2Kit(s);
         if (!want) {
           v.step = 'refuel';
           return;
@@ -2569,6 +4397,11 @@ class Autopilot {
           v.step = s.saves > 0 && s.saveok ? 'save' : 'leave';
           return;
         }
+        if (this.exp2?.wantSave && this.exp2.active && this.loadSafe(s)) {
+          this.exp2.wantSave = false;
+          v.step = s.saves > 0 && s.saveok ? 'save' : 'leave';
+          return;
+        }
         v.step = this.shouldSave(s) ? 'save' : 'leave';
         return;
       }
@@ -2586,7 +4419,11 @@ class Autopilot {
         if (!s.leave) {
           // The expedition goes out only with its whole kit; until then the trips mine.
           if (this.exp?.active) this.exp.go = s.baseidx === 0 && this.expKitDone(s);
-          this.depart = this.exp?.go ? this.expDepart(s) : this.departTime(s);
+          if (this.exp2?.active && s.baseidx === 1) this.exp2.go = this.exp2KitDone(s);
+          this.depart = s.baseidx === 2 ? this.mountainDepart(s)
+            : this.exp2?.go && s.baseidx === 1 ? this.exp2Depart(s)
+            : this.exp?.go ? this.expDepart(s)
+            : this.departTime(s);
           this.tap(s, K.ESC);
           return;
         }
@@ -2630,11 +4467,18 @@ class Autopilot {
     if (ticks > 600) this.income = 0.7 * (this.income ?? earned / ticks) + 0.3 * (earned / ticks);
     // A trip home with nothing to sell: its departure time is set aside, as for one that found
     // nothing at all, and it counts towards a stall.
-    if (s.minprof === 0 && this.trip.depart !== undefined && !this.exp?.go) {
+    if (s.minprof === 0 && this.trip.depart !== undefined && !this.exp?.go && !this.exp2?.go) {
       for (let k = -10; k <= 10; k++) this.badDepart.set((this.trip.depart + k + DAY_MIN) % DAY_MIN, 3);
       this.emptyTrips = (this.emptyTrips ?? 0) + 1;
     } else if (s.minprof > 0) {
       this.emptyTrips = 0;
+    }
+    if (s.baseidx === 1 && s.engine >= 6 && s.drillx >= 5 && s.fuelmax >= 2000 && s.radiator >= 5
+        && !this.exp2?.go) {
+      const gotMega = this.trip.sawMega || s.fuelmax > this.trip.fuelmax0
+        || s.hullmax > this.trip.hullmax0 || s.tempmax > this.trip.tempmax0;
+      if (gotMega) this.noMegaTrips = 0;
+      else this.noMegaTrips = (this.noMegaTrips ?? 0) + 1;
     }
     this.trip = null;
   }
@@ -2717,6 +4561,10 @@ class Autopilot {
     if (s.dyn < (s.baseidx === 1 ? 8 : 3) && s.tempmax >= LATE_RADIATOR && spare >= GADGETPRICE[2]) {
       return { tab: 3, row: 2, name: 'dynamite', price: GADGETPRICE[2] };
     }
+    // At the second base, once the endgame upgrades are in, save for the endgame kit instead of
+    // non-essential top-tier upgrades (even while finishing any remaining reachable Mega parts).
+    const saving2 = s.baseidx === 1 && s.baseok[1] && this.exp2UpgradesMet(s);
+    if (saving2) return null;
     // Before the expedition to the second base, only the upgrades it needs; once they are in,
     // the money goes to its kit, apart from the 1,000 L tank and the 600-hit hull, since
     // lightning (70) and earthquake rocks (80) come three or four at a time, and the 500 F
@@ -2725,6 +4573,14 @@ class Autopilot {
     const exp = s.baseidx === 0 && s.baseok[1] && !this.exp?.done;
     for (const [col, tier] of UPGRADE_PLAN) {
       if (s.upgrades[col][tier - 1] || s[TIER[col]] >= tier) continue;
+      // At Base 2, never spend millions on top-tier upgrades beyond what the endgame needs
+      // (Cargo 7, Bio-X 7, Radiator 6/7) — save that money for Engine 7, Battery 6 and the kit.
+      if (s.baseidx === 1 && s.baseok[1]
+          && ((col === C && tier >= 7) || (col === B && tier >= 7) || (col === R && tier >= 6))) continue;
+      // At Base 2, do not spend $3M on Fuel Tank 7 while the free 6,000 L Mega Fuel Tank (43) is
+      // still present and potentially reachable under Base 2.
+      if (s.baseidx === 1 && col === F && tier === 7 && (this.noMegaTrips ?? 0) < 2
+          && this.hasMegaTile(s, 43)) return null;
       if (exp && this.expTiersMet(s) && !(col === F && tier <= 5) && !(col === H && tier <= 6)
           && !(col === R && tier <= 5)) continue;
       // Until then the shielding, which lets the trips take radioactive minerals, the cargo bay
