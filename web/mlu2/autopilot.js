@@ -1589,9 +1589,11 @@ class Autopilot {
   /** Worth of collecting tile v, in dollars, or 0. */
   worth(s, v, x = s.iposx) {
     // Coal and petroleum, with the burner and room in the battery, become charge: counted at
-    // the energy's worth to a trip, far above their price.
-    if (v === 1 && s.coalb === 1 && s.processor && s.battery + 10 <= s.batmax) return 10 * ENERGY_WORTH;
-    if (v === 2 && s.petrolr === 1 && s.processor && s.battery + 20 <= s.batmax) return 20 * ENERGY_WORTH;
+    // the energy's worth to a trip, far above their price (skipped at Base 2 once a 2,000 L tank
+    // is fitted and energy is healthy, where digging cheap tiles triggers $1,600 earthquakes).
+    const cheapFuelOk = s.baseidx !== 1 || s.fuelmax < 2000 || s.fuel + s.battery < 600;
+    if (v === 1 && cheapFuelOk && s.coalb === 1 && s.processor && s.battery + 10 <= s.batmax) return 10 * ENERGY_WORTH;
+    if (v === 2 && cheapFuelOk && s.petrolr === 1 && s.processor && s.battery + 20 <= s.batmax) return 20 * ENERGY_WORTH;
     if (v >= 1 && v <= 27) {
       // Carrying two pieces of dark matter can blow up the pod at any tick.
       if (v === 27 && s.minerals[27] >= 1) return 0;
@@ -1600,7 +1602,11 @@ class Autopilot {
       if (getWeight(v) + s.cargo > s.cargomax) return mission;
       // Radiation past the shielding's limit is fatal.
       if (s.rx + getRx(v) > s.biomax) return 0;
-      return Math.floor((getPrice(v) * s.money_factor) / 10) + mission;
+      const sale = Math.floor((getPrice(v) * s.money_factor) / 10);
+      // At Base 2, skip cheap shallow minerals (< $500) unless wanted by a mission: digging them
+      // triggers $1,600 earthquake rocks and loses money every trip.
+      if (s.baseidx === 1 && mission === 0 && sale < 500 && s.money >= 50000) return 0;
+      return sale + mission;
     }
     if (v === 34) return getWeight(v) + s.cargo > s.cargomax ? 0 : 4e6 * s.money_factor / 10;
     if (v === 46 && s.fuelmax < COOLING_TANK) return 0;
@@ -1781,7 +1787,12 @@ class Autopilot {
           else if (!this.returnOk(s, du, h, ux, uy, budget - eNeed)) diag.late++;
           if (h < Infinity && eNeed < budget && this.returnOk(s, du, h, ux, uy, budget - eNeed)) {
             if (wanted?.has(v)) wanted.set(v, wanted.get(v) + 1);
-            const score = worth / (du + 30 + Math.max(0, h - hHere));
+            // At Base 2, weight extra climb-home distance by the tile's share of remaining cargo
+            // (MLU 1 rule) so rich deep gems are not priced out by the full return climb.
+            const freeCargo = Math.max(1, s.cargomax - s.cargo);
+            const share = (s.baseidx === 1 && v >= 1 && v <= 27)
+              ? Math.min(1, Math.max(0.25, getWeight(v) / freeCargo)) : 1;
+            const score = worth / (du + 30 + share * Math.max(0, h - hHere));
             if (score > bestScore) {
               bestScore = score;
               best = uI;
@@ -1806,7 +1817,10 @@ class Autopilot {
             const bw = this.worth(s, bv, tx);
             if (bw <= 0) continue;
             if (wanted?.has(bv)) wanted.set(bv, wanted.get(bv) + 1);
-            const score = bw / (du + 25 + Math.max(0, h - hHere));
+            const freeCargo = Math.max(1, s.cargomax - s.cargo);
+            const share = (s.baseidx === 1 && bv >= 1 && bv <= 27)
+              ? Math.min(1, Math.max(0.25, getWeight(bv) / freeCargo)) : 1;
+            const score = bw / (du + 25 + share * Math.max(0, h - hHere));
             if (score > bestScore) {
               bestScore = score;
               best = uI;
@@ -2868,10 +2882,10 @@ class Autopilot {
     let cost = 0;
     for (const n of needs) cost += Math.max(0, n.want - n.have) * n.price;
     if (!this.exp2?.active) {
-      // Before first crossing col 3,000, wait until we can afford the full Mountain kit plus
-      // $350,000 for restocking across the 3 weapon raids and Hill 3 staging at Base 2 (note:
-      // collecting the 3 weapons also triggers +$1M score milestone bonuses).
-      const fullExtra = land || s.xmax >= 3500 ? 0 : (weapon ? 1200000 : 350000);
+      // Before first crossing col 3,000, wait until we can afford the Stage 0 raid kit plus
+      // $300,000 for restocking across the 3 weapon raids (collecting the 3 weapons also triggers
+      // +$1M score milestone bonuses and unlocks Lava Energy Converter for zero Base 2 fuel cost).
+      const fullExtra = land || s.xmax >= 3500 ? 0 : (weapon ? 300000 : 350000);
       if (s.money - cost < keep + fullExtra) return null;
       this.exp2 = { active: true, wantSave: true, fails: 0, finalPush: staged };
     }
@@ -3834,6 +3848,24 @@ class Autopilot {
       e.dropAtX = undefined;
     }
 
+    // 5c. Overheat protection (especially with a 500 F radiator if Mega Cooling was unreachable):
+    //     before morning heat reaches tempmax, Teleporter 2 to Base 3 for a fresh cold night.
+    if (iy >= 5 && iy <= 12 && s.temp >= s.tempmax - 65 && s.tel2 >= 2 && s.baseok[2]
+        && s.xmax >= 4020 && s.digtimr === 0) {
+      let tel2Land = -1;
+      for (let j = 5; j <= 12; j++) {
+        if (m[s.xmax][j] === SPACE) { tel2Land = j; break; }
+      }
+      if (tel2Land === iy) {
+        e.recharging = false;
+        e.nanoHeal = false;
+        this.keys(s);
+        this.tap(s, K.W);
+        this.status = `Endgame: Teleporter 2 to Base 3 to avoid overheat (col ${s.xmax})`;
+        return;
+      }
+    }
+
     // 6. On our current Laser Highway row (rows 5..12): recharge battery from the nearest dry Lava Rock (31) behind us!
     let walkBackLR = -1;
     if (iy >= 5 && iy <= 12 && s.converter && s.tractor === 1) {
@@ -3855,9 +3887,10 @@ class Autopilot {
       // Before crossing a magma vein inside Obsidian Mass 1 (4,095..4,270) whose Ice Bomb seal will
       // cut off our access to Lava Rocks behind us, walk back and top off battery to 100% first!
       let veinSoon = false;
-      if (inObsZone && lrX >= 0 && ix - lrX <= 120 && s.mapmode[ix][iy] !== MAGMA && s.battery < batGoal - 200) {
-        for (let dx = 1; dx <= 6 && ix + dx < 5000; dx++) {
-          if (s.mapmode[ix + dx][iy] === MAGMA) { veinSoon = true; break; }
+      if (inObsZone && lrX >= 0 && ix - lrX <= 120 && s.mapmode[ix][iy] !== MAGMA && s.battery < batGoal - 50) {
+        for (let dx = 1; dx <= 8 && ix + dx < 5000; dx++) {
+          const mv = m[ix + dx][iy];
+          if (s.mapmode[ix + dx][iy] === MAGMA || (mv >= 75 && mv <= 79)) { veinSoon = true; break; }
         }
       }
       if (s.battery >= batGoal || lrX < 0) e.recharging = false;
@@ -3895,7 +3928,7 @@ class Autopilot {
           if (m[s.xmax][j] === SPACE) { tel2Land = j; break; }
         }
       }
-      const canNightReset = tel2Land === iy && s.digtimr === 0 && s.fuel > 750;
+      const canNightReset = tel2Land === iy && s.digtimr === 0 && s.fuel + s.battery > 750;
       const postChimneyLow = ix >= 4748 && s.shield <= 2;
       const travelTempCap = canNightReset ? 60 : (postChimneyLow ? 420 : (ix >= 4645 && s.shield <= 2 ? 280 : 100));
       let coolMins = 0;
@@ -3912,15 +3945,19 @@ class Autopilot {
       const estMinsLeft = Math.ceil((obsLeft * 95 + rockLeft * 18 + 1500) / TICKS_PER_MIN);
       const nearChimney = ix >= 4645 && ix < 4702 && s.shield <= 10;
       const needHeal = s.shield < 14 || nearChimney || postChimneyLow;
-      const healTarget = (nearChimney || postChimneyLow || canNightReset) ? 120 : Math.max(200, s.hullmax - 1220);
-      const healStart = postChimneyLow ? 450 : (nearChimney ? 350 : s.hullmax - 920);
-      const fuelOk = s.fuel > (nearChimney || postChimneyLow ? 500 : 1000) || (walkBackLR >= 0 && s.fuel > 500);
+      const postChimneyCold = ix >= 4748 && s.shield <= 6 && s.temp <= 0;
+      const healTarget = (nearChimney || postChimneyLow || postChimneyCold || canNightReset) ? 120 : Math.max(200, s.hullmax - 1220);
+      const healStart = (postChimneyLow || postChimneyCold) ? 450 : (nearChimney ? 350 : s.hullmax - 920);
+      const fuelOk = s.fuel + s.battery > (nearChimney || postChimneyLow ? 500 : 1000)
+        || (walkBackLR >= 0 && s.fuel + s.battery > 500);
+      const tNowEst = tempAt(clockAt(s, 0).hrs, ix, iy) + 100;
       const tNext10 = tempAt(clockAt(s, 10 * TICKS_PER_MIN).hrs, ix, iy) + 100;
+      const isMorning = s.hours >= 2 && s.hours <= 5 && tNext10 > tNowEst;
       const safeToWaitHot = s.radf >= 0.05
-        ? (s.temp <= 45 && tNext10 <= 50)
-        : (s.temp <= 120 && tNext10 <= 140);
+        ? (!isMorning ? s.temp <= 120 : (s.temp <= 45 && tNext10 <= 50))
+        : (!isMorning ? s.temp <= 250 : (s.temp <= 120 && tNext10 <= 140));
       // Trigger a Base 3 Night Reset if:
-      //  - we are getting hot while dry-healing (safeToWaitHot became false), OR
+      //  - morning warmth makes dry waiting/sealing unsafe (!safeToWaitHot), OR
       //  - we finished healing (or are approaching the Chimney/endgame) and morning warmth is too
       //    close for a full 15-tick Ice Bomb run to Victory!
       if (canNightReset && (!safeToWaitHot || (s.hull <= healTarget && coolMins <= estMinsLeft + 10)
@@ -4003,11 +4040,12 @@ class Autopilot {
 
     // 8a. Energy-short Obsidian TNT assist: if trapped east of a magma seal inside Obsidian Mass 1
     //     with NO walk-back Lava Rock and not enough total energy to reach the next Row-(iy+1) Lava
-    //     Rock via Laser Cannon alone, spend surplus TNT against Row-5 Obsidian (0 energy, 20% break
-    //     per tile in 5x5) so we save energy to reach the next Lava Rock.
-    if (wall && dist === 1 && m[wx][iy] === 33 && walkBackLR < 0
-        && ix >= 4115 && ix <= 4270 && s.mapmode[ix][iy] !== MAGMA && s.tnt > 0
-        && this.tickNo - (e.lastExplTick ?? -99) >= 5 && s.digtimr === 0 && this.noNuke(s, ix, iy, 2)) {
+    //     Rock via Laser Cannon alone, spend surplus TNT ONLY when BOTH (wx, iy) and (wx+1, iy) are
+    //     Obsidian (0.4 expected tiles/TNT instead of 0.2!), holding fire during the 5-tick blast
+    //     cooldown so Laser doesn't waste 134 energy before TNT gets its second roll!
+    if (wall && dist === 1 && m[wx][iy] === 33 && wx + 1 < 5000 && m[wx + 1][iy] === 33
+        && walkBackLR < 0 && ix >= 4115 && ix <= 4270 && s.mapmode[ix][iy] !== MAGMA && s.tnt > 0
+        && s.digtimr === 0 && this.noNuke(s, ix, iy, 2)) {
       let obsAhead = 0;
       for (let x = Math.min(wx, 4300); x <= 4300; x++) {
         if (m[x][iy + 1] === 31) break;
@@ -4025,10 +4063,12 @@ class Autopilot {
           }
         }
         if (!tntMagma) {
-          e.lastExplTick = this.tickNo;
           const hover = isOpen(m[ix][iy + 1]) && s.posy > iy + 0.05;
           this.keys(s, { up: hover });
-          this.tap(s, K.X);
+          if (this.tickNo - (e.lastExplTick ?? -99) >= 5) {
+            e.lastExplTick = this.tickNo;
+            this.tap(s, K.X);
+          }
           this.status = `Endgame: TNT conserving energy on obsidian at col ${wx}`;
           return;
         }
@@ -4199,7 +4239,24 @@ class Autopilot {
         return;
       }
       const explReady = this.tickNo - (e.lastExplTick ?? -99) >= 5;
-      // Preserve last 8 Dynamites for magma airlocks; use our 30 TNT for wall-over-gap blasts once dyn <= 8!
+      // Preserve Dynamite for magma airlocks: if we hit a 3+ tile wall-over-gap domino chain
+      // where dropping 1 row wasn't possible, switch to TNT (clears 2 tiles per blast instead of 1,
+      // halving explosive burn!) once gapChain >= 2 and TNT is available (and no magma nearby).
+      const useTntGap = gapChain >= 2 && s.tnt > climbReserve && m[wx][iy] !== 33 && this.noNuke(s, ix, iy, 2)
+        && !this.lavaInBox(s, ix, iy, 3);
+      if (useTntGap) {
+        this.keys(s, { up: hover });
+        if (explReady && s.digtimr === 0) {
+          e.lastExplTick = this.tickNo;
+          this.tap(s, K.X);
+          e.gapBlasts = gapChain + 1;
+        }
+        this.status = `Endgame: TNT blasting row ${iy} wall over gap`;
+        return;
+      }
+      // Preserve last 8 Dynamites for magma airlocks (and 1 Dynamite when on Row 6+ for the Victory
+      // climb at col 4,984!); use TNT for wall-over-gap blasts once dyn <= 8.
+      const gapDynKeep = iy > 5 ? 1 : 0;
       if (m[wx][iy] !== 33 && s.dyn > 8 && this.noNuke(s, ix, iy, 1)) {
         this.keys(s, { up: hover });
         if (explReady && s.digtimr === 0) {
@@ -4220,7 +4277,7 @@ class Autopilot {
         this.status = `Endgame: TNT blasting row ${iy} wall over gap`;
         return;
       }
-      if (m[wx][iy] !== 33 && s.dyn > climbReserve && this.noNuke(s, ix, iy, 1)) {
+      if (m[wx][iy] !== 33 && s.dyn > Math.max(climbReserve, gapDynKeep) && this.noNuke(s, ix, iy, 1)) {
         this.keys(s, { up: hover });
         if (explReady && s.digtimr === 0) {
           e.lastExplTick = this.tickNo;
@@ -4498,20 +4555,20 @@ class Autopilot {
     if (s.baseidx >= 2) return null;
     // Once trips have gone past column 300, where rain begins, the Lightning Charger: lightning
     // then charges the battery of a pod in the air instead of striking it. Save for it ahead of
-    // dearer upgrades once the pod has the 400 F radiator and 250-hit hull.
+    // dearer upgrades as soon as the pod has the 500 L fuel tank and 100-hit hull.
     if (!s.echarger && s.xmax > 300) {
       if (spare >= GADGETPRICE[19]) {
         return { tab: 3, row: 19, name: 'the Lightning Charger', price: GADGETPRICE[19] };
       }
-      if (s.radiator >= 4 && s.hullx >= 5 && s.biox >= 4) return null;
+      if (s.fueltank >= 4 && s.hullx >= 4) return null;
     }
     // The Jet Glider, once the engine can take its load: trips cross the surface far faster.
     if (!s.jet && s.engine >= 4 && spare >= GADGETPRICE[15]) {
       return { tab: 3, row: 15, name: 'the Jet Glider', price: GADGETPRICE[15] };
     }
-    // The Coal Burner and the Petroleum Refinery, once the battery holds 400 MW: coal and
-    // petroleum, worth little in the base, then charge the battery, which is used before the fuel.
-    if (s.batx >= 3 && s.coalb !== 1 && spare >= GADGETPRICE[10]) {
+    // The Coal Burner once the battery holds 100 MW (MLU 1 rule: pays for itself in 1 trip), and
+    // the Petroleum Refinery once the battery holds 400 MW: coal and petroleum become free charge.
+    if (s.batx >= 2 && s.coalb !== 1 && spare >= GADGETPRICE[10]) {
       return { tab: 3, row: 10, name: 'the Coal Burner', price: GADGETPRICE[10] };
     }
     if (s.batx >= 3 && s.petrolr !== 1 && spare >= GADGETPRICE[11]) {
@@ -4591,10 +4648,13 @@ class Autopilot {
       if (exp && EXP_TIERS[TIER[col]] !== undefined && tier > EXP_TIERS[TIER[col]] && !(col === F && tier <= 5)
           && !(col === H && tier <= 6) && !(col === R && tier <= 5)) continue;
       const price = getUpgradePrice(7 * col + tier - 1);
+      // For major Base 2 endgame upgrades ($1M+), keep only $15,000 for 1 refill rather than the
+      // full $46k upkeep reserve so we don't stall just short of Battery 6 or Engine 7.
+      const avail = s.baseidx === 1 && price >= 1000000 ? s.money - 15000 : spare;
       // At the second base, while the trips no longer pay, the next upgrade it can pay for:
       // the one next in order may cost more than what is left in reach will ever bring in.
-      if (price > spare && s.baseidx === 1 && this.income < POOR_INCOME) continue;
-      if (price > spare) return null;
+      if (price > avail && s.baseidx === 1 && this.income < POOR_INCOME) continue;
+      if (price > avail) return null;
       return { tab: 2, col, row: tier - 1, name: `${TIER[col]} ${tier}`, price };
     }
     void GADGETPRICE;
