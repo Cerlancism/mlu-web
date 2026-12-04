@@ -3769,9 +3769,18 @@ class Autopilot {
       return;
     }
 
-    // 5. If below row 5, only return up automatically when the tile above is ALREADY open AND NOT
-    //    magma (free & dry), not under a Row-4 horizontal magma vein, and won't trap us under
-    //    Obsidian over a hole — OR when near Victory exit.
+    // 5. If dropping down to solid floor below from Step 9b, finish falling to the target row first.
+    if (e.droppingToY) {
+      if (iy < e.droppingToY && isOpen(m[ix][iy + 1])) {
+        this.keys(s);
+        this.status = `Endgame: dropping to floor at col ${ix}, row ${e.droppingToY}`;
+        return;
+      }
+      e.droppingToY = 0;
+    }
+    // If below row 5, only return up automatically when the tile above is ALREADY open AND NOT
+    // magma (free & dry), not under a Row-4 horizontal magma vein, and won't trap us under
+    // Obsidian over a hole — OR when near Victory exit.
     if (iy <= 5) e.dropUntilX = undefined;
     const climbObsTrap = iy > 5 && ix + 1 < 5000 && m[ix + 1][iy - 1] === 33 && isOpen(m[ix][iy]) && isOpen(m[ix + 1][iy]);
     const row4MagmaAbove = iy === 6 && (s.mapmode[ix][4] === MAGMA
@@ -4128,10 +4137,12 @@ class Autopilot {
 
     // 8b. No-Ice-Bomb Magma Sprint: if we are out of Ice Bombs (cannot seal behind us anyway)
     //     and standing in magma against non-Obsidian rock, blast with TNT (2 tiles / 1 tick) or
-    //     Dynamite (1 tile / 1 tick) — 2x faster than Laser Cannon! Reserve iy-5 explosives if
-    //     already on Row 6+ near Victory so we can blast straight up into Row 4.
-    const climbReserve = iy > 5 && ix >= 4750 ? Math.min(3, iy - 5) : 0;
-    const tntClimbReserve = Math.ceil(climbReserve / 2);
+    //     Dynamite (1 tile / 1 tick) — 2x faster than Laser Cannon! Past col 4,750 always reserve
+    //     at least 1 TNT (or 2 Dynamite if out of TNT) even while on Row 5, since a blast or gap
+    //     can drop us to Row 6–7 before col 4,980 and we need a blast (capable of breaking Marble)
+    //     to climb straight up into Row 4 Victory sky!
+    const climbReserve = ix >= 4750 ? Math.max(s.tnt === 0 ? 2 : 0, iy > 5 ? Math.min(3, iy - 5) : 0) : 0;
+    const tntClimbReserve = ix >= 4750 ? Math.max(1, iy > 5 ? Math.ceil((iy - 5) / 2) : 0) : 0;
     if (s.iceb === 0 && s.mapmode[ix][iy] === MAGMA && wall && dist === 1 && m[wx][iy] !== 33
         && this.tickNo - (e.lastExplTick ?? -99) >= 5 && s.digtimr === 0) {
       const hover = isOpen(m[ix][iy + 1]) && s.posy > iy + 0.05;
@@ -4268,10 +4279,26 @@ class Autopilot {
         return;
       }
       // If hovering over an open hole right next to a wall:
-      // 1) Over magma footing: freeze row iy+1 when facing Obsidian (33), after >= 5 consecutive
-      //    gap blasts (prevents burning all Dynamite + TNT in a domino chain while reserving 6+
-      //    Ice Bombs for airlocks), OR if out of Dynamite and TNT (never hover forever!).
       const gapChain = (e.gapBlasts ?? 0);
+      const explReady = this.tickNo - (e.lastExplTick ?? -99) >= 5;
+      const gapDynKeep = s.tnt === 0 ? 1 : (iy > 5 ? 1 : 0);
+      // 0) If the floor tile 1 col ahead (ix+1, iy+1) is Marble (30) or Obsidian (33), Dynamite
+      //    clears the wall while leaving that floor tile 100% intact (unlike TNT, which destroys
+      //    Marble and kicks off a 14-TNT domino chain!). Always prefer 1 Dynamite here!
+      if (m[wx][iy] !== 33 && m[wx][iy] !== 30
+          && (m[ix + 1][iy + 1] === 30 || m[ix + 1][iy + 1] === 33)
+          && s.dyn > Math.max(climbReserve, gapDynKeep) && this.noNuke(s, ix, iy, 1)) {
+        this.keys(s, { up: hover });
+        if (explReady && s.digtimr === 0) {
+          e.lastExplTick = this.tickNo;
+          this.tap(s, K.Z);
+          e.gapBlasts = gapChain + 1;
+        }
+        this.status = `Endgame: blasting row ${iy} wall onto solid footing`;
+        return;
+      }
+      // 1) Over static magma footing: freeze row iy+1 when facing Obsidian (33), after >= 4
+      //    consecutive gap blasts (when >= 3 Ice Bombs remain), OR if out of Dynamite and TNT.
       if (m[ix][iy + 1] === MAGMA && (m[wx][iy] === 33 || (gapChain >= 4 && s.iceb >= 3) || (s.dyn <= 1 && s.tnt === 0))
           && s.iceb > 0 && !s.ibomb && s.fuel + s.battery >= 100) {
         this.keys(s, { up: hover });
@@ -4280,22 +4307,28 @@ class Autopilot {
         this.status = `Endgame: freezing magma footing on row ${iy + 1}`;
         return;
       }
-      // 2) Limit consecutive wall-over-gap Dynamites to 2 on Row 5 (never burn 30 Dynamite in a domino
-      //    chain!): after 2 in a row (or when already on Row 6+), drop 1 row onto DRY SPACE with
-      //    solid floor below, or onto magma floor after 4+ gap blasts if short on Ice Bombs.
-      const dropFloorOk = m[ix][iy + 1] === SPACE
-        || (gapChain >= 4 && m[ix][iy + 1] === MAGMA && s.iceb < 3 && iy < 8);
-      if ((iy > 5 || gapChain >= 2 || s.dyn <= 15) && dropFloorOk && iy < 10 && !isOpen(m[ix][iy + 2])) {
+      // 2) Limit consecutive wall-over-gap blasts so we never burn 15+ TNT/Dynamite in a domino
+      //    chain: drop onto solid footing 1–2 rows below (dry SPACE holes of 1–2 rows, or magma
+      //    75..79 holes once gapChain >= 3 and Ice Bombs are low or flowing magma cannot be frozen).
+      const belowV = m[ix][iy + 1];
+      const belowMagma = belowV >= 75 && belowV <= 79;
+      const allowTwoRowDrop = ix >= 4300 && iy <= 6;
+      const dryDropFloor = belowV === SPACE && ((!isOpen(m[ix][iy + 2]))
+        || (allowTwoRowDrop && m[ix][iy + 2] === SPACE && iy + 3 < ROWS && !isOpen(m[ix][iy + 3])));
+      const magmaDropFloor = belowMagma && gapChain >= 3
+        && (belowV !== MAGMA || s.iceb < 3) && iy <= 6
+        && (!isOpen(m[ix][iy + 2]) || (allowTwoRowDrop && iy + 3 < ROWS && !isOpen(m[ix][iy + 3])));
+      if ((iy > 5 || gapChain >= 2 || s.dyn <= 15) && (dryDropFloor || magmaDropFloor) && iy < 10) {
         e.dropUntilX = Math.max(e.dropUntilX ?? 0, ix + 1);
+        if (allowTwoRowDrop) e.droppingToY = !isOpen(m[ix][iy + 2]) ? iy + 1 : iy + 2;
         e.gapBlasts = 0;
         this.keys(s);
-        this.status = `Endgame: dropping to floor at col ${ix}, row ${iy + 1}`;
+        this.status = `Endgame: dropping to floor at col ${ix}, row ${e.droppingToY || iy + 1}`;
         return;
       }
-      const explReady = this.tickNo - (e.lastExplTick ?? -99) >= 5;
       // Preserve Dynamite for magma airlocks: if we hit a 3+ tile wall-over-gap domino chain
-      // where dropping 1 row wasn't possible, switch to TNT (clears 2 tiles per blast instead of 1,
-      // halving explosive burn!) once gapChain >= 2 and TNT is available (and no magma nearby).
+      // where dropping wasn't possible, switch to TNT (clears 2 tiles per blast instead of 1)
+      // once gapChain >= 2 and TNT is available (and no magma nearby).
       const useTntGap = gapChain >= 2 && s.tnt > tntClimbReserve && m[wx][iy] !== 33 && this.noNuke(s, ix, iy, 2)
         && (s.mapmode[ix][iy] === MAGMA || !this.lavaInBox(s, ix, iy, 3));
       if (useTntGap) {
@@ -4310,7 +4343,6 @@ class Autopilot {
       }
       // Preserve last 8 Dynamites for magma airlocks (and always keep 1 final explosive when tnt=0
       // so we can blast up from Row 6 to Row 4 Victory exit at col 4,984!).
-      const gapDynKeep = s.tnt === 0 ? 1 : (iy > 5 ? 1 : 0);
       if (m[wx][iy] !== 33 && m[wx][iy] !== 30 && s.dyn > 8 && this.noNuke(s, ix, iy, 1)) {
         this.keys(s, { up: hover });
         if (explReady && s.digtimr === 0) {
