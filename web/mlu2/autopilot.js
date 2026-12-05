@@ -248,6 +248,8 @@ class Autopilot {
     // The endgame expedition from the second base to column 4,980; kept across visits.
     this.exp2 = null;
     this.savedBase3 = false;
+    // Whether the trips from the second base reach east past column 2,999; kept across visits.
+    this.b2East = false;
     this.hadConverter = false;
     this.hadBat6Conv = false;
     // Departure minutes whose trip found nothing to dig, until the next purchase.
@@ -395,9 +397,17 @@ class Autopilot {
       this.exp2.dropUntilX = undefined;
       this.exp2.recharging = false;
     }
-    if (this.exp2?.active && s.baseidx === 1) {
+    // The game is reset before the start page shows: the base and the furthest column are the
+    // ones noted while the loss was showing. A loss on the way out from the second base sends
+    // the loaded game back to mining until the next visit to the base chooses a departure again:
+    // a loaded game starts at the departure time saved, which may not suit the endgame.
+    const base = this.lossBase ?? s.baseidx;
+    const xmax = this.lossXmax ?? s.xmax;
+    this.lossBase = undefined;
+    this.lossXmax = undefined;
+    if (this.exp2?.active && base === 1) {
       this.exp2.go = false;
-      if (s.xmax < 3500 && ++this.exp2.fails >= 4) this.exp2 = { active: false, restUntil: this.tickNo + 100000 };
+      if (xmax < 3500 && ++this.exp2.fails >= 4) this.exp2 = { active: false, restUntil: this.tickNo + 100000 };
     }
   }
 
@@ -461,6 +471,8 @@ class Autopilot {
     if (s.msg) {
       this.releaseAll(s);
       this.lastMsg = s.msgstr;
+      this.lossBase = s.baseidx;
+      this.lossXmax = s.xmax;
       this.status = `Lost: ${s.msgstr}`;
       return;
     }
@@ -499,11 +511,14 @@ class Autopilot {
       return;
     }
     // At the second base, a hull repair kit when the hull has no more than one earthquake rock
-    // left, or two while an earthquake drops rocks, and a Shield on the open surface once
-    // meteors have been unlocked past column 3,000.
+    // left, or two while an earthquake drops rocks, and a Shield on the open surface where
+    // meteors fall (east of column 3,000 once it has been crossed, and east of 1,500 once 3,500
+    // has) when a meteor's 300 damage would leave the hull fewer than 50 hits: a hit costs about
+    // $6,000 to mend and a Shield $10,000.
     if (s.baseidx === 1 && s.hullfix > 0 && s.hull >= 250
         && s.hullmax - s.hull < (s.earthq && s.rockfall && s.eqtimr < 150 ? 170 : 90)) this.tap(s, K.A);
-    if (s.baseidx === 1 && s.xmax >= 3000 && s.iposy <= 4 && Math.abs(s.iposx - BASEX[1]) > 4
+    if (s.baseidx === 1 && ((s.xmax > 3000 && s.iposx > 3000) || (s.xmax > 3500 && s.iposx > 1500))
+        && s.iposy <= 4 && Math.abs(s.iposx - BASEX[1]) > 4 && s.hullmax - s.hull < 350
         && !s.shieldx && s.shield > 0) this.tap(s, K.V);
     if (this.danger(s)) return;
     if (this.dodge(s)) return;
@@ -874,13 +889,18 @@ class Autopilot {
     const bx = BASEX[s.baseidx];
     // At the second base, cover all of columns 2,000 to 2,999 (where the Mega parts lie) without
     // crossing column 3,000 during mining: past 3,000 meteors start and missions ask for dark
-    // matter and deep crystals that do not lie around this base.
+    // matter and deep crystals that do not lie around this base. Once column 3,000 has been
+    // crossed, or three trips in a row have found nothing, reach east as far as column 3,599
+    // instead: the crystals those missions want lie there, and by then the ground left under and
+    // west of the lava pool is often walled off, by the pool and by the pod's own shafts, since a
+    // pod digs sideways only standing on ground.
     const reach = s.baseidx === 1 ? 605 : REACH;
     let x0 = Math.max(0, Math.min(bx, s.iposx - reach));
     let x1 = Math.min(4999, Math.max(bx + 3, s.iposx + reach));
     if (s.baseidx === 1) {
-      x0 = Math.min(x0, 2000);
-      x1 = Math.min(x1, 2999);
+      if (s.xmax >= 3000 || (this.emptyTrips ?? 0) >= 3) this.b2East = true;
+      x0 = this.b2East ? Math.max(x0, 2000) : Math.min(x0, 2000);
+      x1 = Math.min(x1, this.b2East ? 3599 : 2999);
     }
     this.win = { x0, x1, w: x1 - x0 + 1 };
     this.prepare(s);
@@ -2318,7 +2338,13 @@ class Autopilot {
     // The dig is checked again with the pod as it is now: damage taken since the plan, say.
     if (this.win && t.x >= this.win.x0 && t.x <= this.win.x1) {
       const tNow = tempAt(clockAt(s, 0).hrs, s.iposx, s.iposy);
-      if (this.digCost(s, t.x, t.y, t.how === DIG_DOWN, tNow) === Infinity) {
+      // On the way home the drill's reserve may be spent, as the home field planned it: checked
+      // without it, every dig home would be refused once the drill is down to its reserve, and
+      // the pod would wander between routes home until its fuel ran out.
+      this.homeSearch = this.goal.startsWith('Going home');
+      const cNow = this.digCost(s, t.x, t.y, t.how === DIG_DOWN, tNow);
+      this.homeSearch = false;
+      if (cNow === Infinity) {
         this.avoid.set(t.y * 5000 + t.x, this.tickNo + 2000);
         this.path = null;
         return;
@@ -2926,8 +2952,11 @@ class Autopilot {
       this.exp2 = { active: true, wantSave: true, fails: 0, finalPush: staged };
     }
     if (staged) this.exp2.finalPush = true;
+    // While the rest of the kit cannot all be paid for now, the trips go on mining for it, and
+    // keep their upkeep: a pod that cannot pay for its repairs digs less and less.
+    const reserve = s.money - cost < keep ? Math.max(keep, this.upkeep(s)) : keep;
     for (const n of needs) {
-      if (n.have < n.want && s.money - n.price >= keep) {
+      if (n.have < n.want && s.money - n.price >= reserve) {
         return { tab: 3, row: n.row, name: n.name, price: n.price };
       }
     }
@@ -2972,7 +3001,8 @@ class Autopilot {
         const b3Lim = { hi: lim.hi - 4, lo: lim.lo, loTransit: lim.loTransit + 4 };
         let b3ok = true;
         for (let d = 0; d <= 15 && b3ok; d += 3) {
-          if (!at(m + d, EXP2.base3 + 3, 4, b3Lim)) b3ok = false;
+          if (!at(m + d, EXP2.base3 + 3, 4, b3Lim) || this.magmaHot(s, m + d, EXP2.out3)
+              || this.magmaHot(s, m + d, EXP2.base3 + 3)) b3ok = false;
         }
         if (!b3ok) continue;
       } else if (!land) {
@@ -3023,7 +3053,7 @@ class Autopilot {
       for (let m = 0; m < DAY_MIN; m++) {
         let ok = true;
         for (let d = 0; d <= 12 && ok; d += 3) {
-          if (!at(m + d, EXP2.base3 + 3, 4, lim)) ok = false;
+          if (!at(m + d, EXP2.base3 + 3, 4, lim) || this.magmaHot(s, m + d, EXP2.base3 + 3)) ok = false;
         }
         if (!ok) continue;
         let len = 0;
@@ -3062,7 +3092,7 @@ class Autopilot {
     for (let m = 0; m < DAY_MIN; m++) {
       let ok = true;
       for (let d = 0; d <= 15 && ok; d += 3) {
-        if (!at(m + d, EXP2.base3 + 3, 4, lim)) ok = false;
+        if (!at(m + d, EXP2.base3 + 3, 4, lim) || this.magmaHot(s, m + d, EXP2.base3 + 3)) ok = false;
       }
       if (!ok) continue;
       // Row 5 at col 4,050 must stay safe for at least 20 minutes to reach the dive at 4,090.
@@ -3086,6 +3116,15 @@ class Autopilot {
       }
     }
     return best;
+  }
+
+  /**
+   * Whether the surface at column x, at minute m of the day, is too hot for the radiator once
+   * flowing magma on screen adds its 100 degrees, as it does around the third base.
+   */
+  magmaHot(s, m, x) {
+    const mm = ((m % DAY_MIN) + DAY_MIN) % DAY_MIN;
+    return tempAt(Math.floor(mm / 60) + (mm % 60) / 60, x, 4) + 100 > s.tempmax - 15;
   }
 
   /** Whether magma could flood tile (x, y) when opened: left, right or above (magma never flows up). */
@@ -3320,6 +3359,14 @@ class Autopilot {
       const land = this.tunnel2Landing(s);
       const staged = land !== null && land.x >= EXP2.stage - 5;
       if (land && (s.tel2 >= 2 || (staged && s.tel2 >= 1))) {
+        // For the last leg, the surface at the third base must not be too hot to reach now, with
+        // flowing magma's 100 degrees: else back into the second base for a cooler departure.
+        const m = clockAt(s, 0).m;
+        if (staged && (this.magmaHot(s, m, EXP2.out3) || this.magmaHot(s, m + 10, EXP2.base3 + 3))) {
+          this.status = 'Endgame: returning to Base 2 for a cooler departure';
+          this.keys(s, { left: true });
+          return;
+        }
         this.status = 'Endgame: Teleporter 2 to Hill 3 tunnel';
         e.hover = false;
         this.keys(s);
@@ -3840,7 +3887,7 @@ class Autopilot {
     // 5b. Dodge LONG Row-4 horizontal magma veins (>= 5 cols wide, which would pour down onto Row 5
     //     for 5+ tiles and cannot be sealed!): drop 1 row to Row 6 ONLY if Row 6 ahead is not itself
     //     a magma lake, so solid Row 5 shields us 100% dry!
-    if (iy === 5 && m[ix][5] === SPACE && ix >= 4008 && ix < 4695) {
+    if (iy === 5 && m[ix][5] === SPACE && ix >= 4008 && (ix < 4695 || (ix >= 4748 && ix < 4970))) {
       let row4VeinAhead = false;
       for (let dx = 1; dx <= 3 && ix + dx + 4 < 5000; dx++) {
         if (s.mapmode[ix + dx][4] === MAGMA
@@ -4802,6 +4849,8 @@ class Autopilot {
       const mm = m % DAY_MIN;
       const t = tempAt(Math.floor(mm / 60) + (mm % 60) / 60, x, 4);
       if (t > lim.hi - 2 || t < lim.loTransit + 2 || molten(x, mm)) return false;
+      // At the third base flowing magma on screen adds 100 degrees.
+      if (s.baseidx === 2 && t + 100 > s.tempmax - 15) return false;
     }
     return true;
   }
