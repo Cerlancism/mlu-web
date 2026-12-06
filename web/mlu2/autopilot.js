@@ -1919,21 +1919,24 @@ class Autopilot {
   search(s, px, py, home, left, goal = null, limits = null) {
     const { x0, w } = this.win;
     const n = w * ROWS;
-    const dist = this.buf('sDist', Float64Array, n);
-    dist.fill(Infinity, 0, n);
-    const energy = this.buf('sEnergy', Float64Array, n);
-    energy.fill(0, 0, n);
-    const prev = this.buf('sPrev', Int32Array, n);
-    prev.fill(-1, 0, n);
-    const how = this.buf('sHow', Int8Array, n);
-    how.fill(0, 0, n);
+    // Two states for each tile: the pod in it as the map shows it (state i), and the pod in it
+    // having come up out of a tile the route dug (state n + i), with nothing under it: the pod
+    // digs sideways only standing on ground, so the two lead on differently.
+    const dist = this.buf('sDist', Float64Array, 2 * n);
+    dist.fill(Infinity, 0, 2 * n);
+    const energy = this.buf('sEnergy', Float64Array, 2 * n);
+    energy.fill(0, 0, 2 * n);
+    const prev = this.buf('sPrev', Int32Array, 2 * n);
+    prev.fill(-1, 0, 2 * n);
+    const how = this.buf('sHow', Int8Array, 2 * n);
+    how.fill(0, 0, 2 * n);
     // The way home from each tile reached: the home field where it is open now, or back along
     // the route, whose tiles are open once dug, to a tile from which the home field leads home.
-    const hb = this.buf('sHb', Float64Array, n);
-    hb.fill(0, 0, n);
-    const hbe = this.buf('sHbe', Float64Array, n);
-    hbe.fill(0, 0, n);
-    const heap = new Heap(n + 16);
+    const hb = this.buf('sHb', Float64Array, 2 * n);
+    hb.fill(0, 0, 2 * n);
+    const hbe = this.buf('sHbe', Float64Array, 2 * n);
+    hbe.fill(0, 0, 2 * n);
+    const heap = new Heap(2 * n + 16);
     const start = this.idx(px, py);
     dist[start] = 0;
     hb[start] = home.dist[start];
@@ -1965,20 +1968,56 @@ class Autopilot {
       const uI = heap.pop();
       if (popped > dist[uI]) continue;
       const du = popped;
-      const ui = uI % w;
-      const uy = (uI - ui) / w;
+      const tI = uI < n ? uI : uI - n;
+      const ui = tI % w;
+      const uy = (tI - ui) / w;
       const ux = x0 + ui;
+      // The route changes the map as it goes: a tile entered from below, out of a tile the route
+      // dug, has nothing under it (the second state), nor has a tile whose floor the route dug on
+      // its way here; the pod would fall back through it. In mountain mode, stepping sideways out
+      // of a BLAST/TNT crater only has a solid floor if (ux, uy + 1) is marble (for dynamite) or
+      // obsidian.
+      this.uNoFloor = uI >= n;
+      this.uBlastKind = 0;
+      {
+        const pI = prev[uI];
+        const uh = how[uI];
+        if (this.mountainMode && (uh === BLAST || uh === BLAST_TNT)) this.uBlastKind = uh;
+        if (pI >= 0 && !this.uNoFloor) {
+          const pT = pI < n ? pI : pI - n;
+          const fromY = (pT - (pT % w)) / w;
+          const fromX = x0 + (pT % w);
+          if (fromX === ux && fromY === uy + 1) {
+            this.uNoFloor = true;
+          } else if (this.mountainMode && (uh === AIR || uh === DRIVE)
+              && (how[pI] === BLAST || how[pI] === BLAST_TNT)) {
+            const fv = s.map[ux][uy + 1];
+            const survived = how[pI] === BLAST ? (fv === 30 || fv === 33) : fv === 33;
+            if (!survived) this.uNoFloor = true;
+          } else if (uy + 1 < ROWS && !isOpen(s.map[ux][uy + 1])
+              && Math.min(dist[tI + w], dist[n + tI + w]) <= du) {
+            for (let j = pI, k = 0; j >= 0 && k < 64; j = prev[j], k++) {
+              if ((j < n ? j : j - n) === tI + w) {
+                this.uNoFloor = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      // The pod's own tile, dug by the route: flying up out of it leaves it open below.
+      const uDug = !isOpen(s.map[ux][uy]);
       if (goal) {
         // Towards a goal: the goal itself (within vertical tolerance if set), or else the tile
         // furthest east reached in time.
         const hit = goal.test ? goal.test(ux, uy, du)
           : goal.tol ? (ux >= goal.x && Math.abs(uy - goal.y) <= goal.tol)
-          : uI === goalI;
+          : tI === goalI;
         if (hit) {
           best = uI;
           break;
         }
-        if (!goal.test && ux > px && uI !== start) {
+        if (!goal.test && ux > px && tI !== start) {
           const dy = Math.abs(uy - goal.y);
           const okY = this.mountainMode ? dy <= 25 : (uy >= goal.y && uy <= goal.y + 1);
           if (okY && (ux > farX || (ux === farX && dy < farDy))) {
@@ -1992,7 +2031,7 @@ class Autopilot {
       // there and set them all off, with the energy they take. Never the pod's own tile: a pod
       // that cannot set them off where it is (not standing) would plan the same empty route
       // there every tick.
-      if (!goal && this.radSites && uI !== start) {
+      if (!goal && this.radSites && tI !== start && !this.uNoFloor) {
         const siteW = this.radSites[ux * 100 + uy];
         if (siteW > 0) {
           const h = hb[uI];
@@ -2012,7 +2051,7 @@ class Autopilot {
       }
       // A tile dug: it is a target if worth it.
       const hw = how[uI];
-      if (!goal && (hw === DIG_DOWN || hw === DIG_SIDE) && uI !== start) {
+      if (!goal && (hw === DIG_DOWN || hw === DIG_SIDE) && tI !== start) {
         const v = s.map[ux][uy];
         const worth = this.worth(s, v, ux);
         if (worth > 0) {
@@ -2041,7 +2080,8 @@ class Autopilot {
       }
       // With the Tractor Beam: standing in tile (ux, uy), any valuable neighbour (including above
       // or beside magma) can be pulled in for 30 energy and 25 ticks with no drill wear or quake.
-      if (!goal && s.tractor === 1 && uy >= 5 && uI !== start && !isOpen(s.map[ux][uy + 1])) {
+      if (!goal && s.tractor === 1 && uy >= 5 && tI !== start && !this.uNoFloor
+          && !isOpen(s.map[ux][uy + 1])) {
         const h = hb[uI];
         const fuelPad = s.fuelmax >= 1000 ? 15 : 3;
         const eNeed = energy[uI] + 30 + 1.35 * hbe[uI] + idleUse(s) * (du + 25 + h) + fuelPad;
@@ -2082,27 +2122,6 @@ class Autopilot {
       }
       if (du > left) continue;
       const t = tempAt(clockAt(s, this.mountainMode ? 0 : du).hrs, ux, uy);
-      // In mountain mode, model real blast physics: coming UP from (ux, uy + 1) means (ux, uy + 1)
-      // is open air (no floor to drill sideways from), and stepping sideways out of a BLAST/TNT
-      // crater only has a solid floor if (ux, uy + 1) is marble (for dynamite) or obsidian.
-      this.uNoFloor = false;
-      this.uBlastKind = 0;
-      if (this.mountainMode) {
-        const pI = prev[uI];
-        const uh = how[uI];
-        if (uh === BLAST || uh === BLAST_TNT) this.uBlastKind = uh;
-        if (pI >= 0) {
-          const py = (pI - (pI % w)) / w;
-          const px = x0 + (pI % w);
-          if (px === ux && py === uy + 1) {
-            this.uNoFloor = true;
-          } else if ((uh === AIR || uh === DRIVE) && (how[pI] === BLAST || how[pI] === BLAST_TNT)) {
-            const fv = s.map[ux][uy + 1];
-            const survived = how[pI] === BLAST ? (fv === 30 || fv === 33) : fv === 33;
-            if (!survived) this.uNoFloor = true;
-          }
-        }
-      }
       for (let k = 0; k < 4; k++) {
         const vx = k === 2 ? ux - 1 : k === 3 ? ux + 1 : ux;
         const vy = k === 0 ? uy - 1 : k === 1 ? uy + 1 : uy;
@@ -2110,7 +2129,8 @@ class Autopilot {
         if (!ed) continue;
         let d = du + ed.ticks;
         let waitE = 0;
-        const vI = this.idx(vx, vy);
+        const vT = this.idx(vx, vy);
+        const vI = uDug && (ed.how === UP || ed.how === BLAST || ed.how === BLAST_TNT) ? n + vT : vT;
         if (d >= dist[vI]) continue;
         // Towards a goal, only the next 3,000 ticks are checked (or current time in mountain mode,
         // where magma penalties inflate d far beyond real ticks).
@@ -2120,7 +2140,7 @@ class Autopilot {
           // ticks until it is, as for deep rows warming up in the morning. It waits only where it
           // can stand still: on ground, which a fall or a hover in the air is not.
           let w = 0;
-          const stand = !isOpen(s.map[ux][uy + 1] ?? 0);
+          const stand = !this.uNoFloor && !isOpen(s.map[ux][uy + 1] ?? 0);
           for (let k = 150; stand && k <= 3000; k += 150) {
             if (!this.safeAt(s, ux, uy, du + k, lim)) break;
             if (this.safeAt(s, vx, vy, du + k + ed.ticks, lim)) {
@@ -2142,19 +2162,34 @@ class Autopilot {
         // Back from v to u: up the way it came down, down the way it came up, or sideways.
         const back = vy > uy ? TICKS[UP] : vy < uy ? TICKS[FALL] : TICKS[DRIVE];
         const backE = vy > uy ? up : vy < uy ? TICKS[FALL] * 0.0015 : side;
-        if (hb[uI] + back < home.dist[vI]) {
+        if (hb[uI] + back < home.dist[vT]) {
           hb[vI] = hb[uI] + back;
           hbe[vI] = hbe[uI] + backE;
         } else {
-          hb[vI] = home.dist[vI];
-          hbe[vI] = home.energy[vI];
+          hb[vI] = home.dist[vT];
+          hbe[vI] = home.energy[vT];
         }
         heap.push(d, vI);
       }
       this.uNoFloor = false;
       this.uBlastKind = 0;
     }
+    // A search left early (a goal reached, or a tile past the time left) leaves these set.
+    this.uNoFloor = false;
+    this.uBlastKind = 0;
     if (goal && !goal.test && best < 0) best = far;
+    if (best >= n) {
+      // Reached in its second state: the tile's own entries are given the state's, so that the
+      // callers, which work in tiles, read them there and the route starts from it.
+      const bT = best - n;
+      dist[bT] = dist[best];
+      energy[bT] = energy[best];
+      prev[bT] = prev[best];
+      how[bT] = how[best];
+      hb[bT] = hb[best];
+      hbe[bT] = hbe[best];
+      best = bT;
+    }
     if (wanted) this.missionReach = wanted;
     return { dist, energy, prev, how, hb, best, bestScore, radSite: bestName === -1,
       bestName: bestName === -1 ? 'a place for Radiation Bombs' : this.tileName(bestName) };
@@ -2178,9 +2213,12 @@ class Autopilot {
     this.glideEnd = undefined;
     const out = [];
     const { x0, w } = this.win;
-    for (let j = i; j >= 0; j = plan.prev[j]) {
-      const xi = j % w;
-      out.push({ x: x0 + xi, y: (j - xi) / w, how: plan.how[j] });
+    // The search's states: n and up are the tiles' second states.
+    const n = w * ROWS;
+    for (let j = i, guard = 0; j >= 0 && guard < 2 * n; j = plan.prev[j], guard++) {
+      const t = j < n ? j : j - n;
+      const xi = t % w;
+      out.push({ x: x0 + xi, y: (t - xi) / w, how: plan.how[j] });
       if (plan.prev[j] < 0) break;
     }
     return out.reverse();

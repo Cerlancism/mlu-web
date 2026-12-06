@@ -1212,7 +1212,7 @@ class Autopilot {
     const sub = this.search(s, tx, ty, Math.max(3, ty - 12), Math.max(ty, Math.min(floor, ty + 12)));
     let best = { worth: 0, cost: 1e9 };
     let bestScore = 0;
-    for (let i = 0; i < sub.dist.length; i++) {
+    for (let i = 0; i < sub.rows * MAP_W; i++) {
       const d = sub.dist[i];
       if (d === Infinity || d === 0 || sub.how[i] < DIG_DOWN) continue;
       const x = i % MAP_W;
@@ -1252,11 +1252,14 @@ class Autopilot {
     bottom = Math.max(bottom, y0);
     const rows = bottom - top + 1;
     const n = rows * MAP_W;
-    const dist = new Float64Array(n).fill(Infinity);
-    const prev = new Int32Array(n).fill(-1);
-    const how = new Int8Array(n);
-    const energy = new Float64Array(n);
-    const heap = new Heap(n + 16);
+    // Two states for each tile: the pod in it as the map shows it (state i), and the pod in it
+    // having come up out of a tile the route dug (state n + i), with nothing under it: the pod
+    // digs sideways only standing on ground, so the two lead on differently.
+    const dist = new Float64Array(2 * n).fill(Infinity);
+    const prev = new Int32Array(2 * n).fill(-1);
+    const how = new Int8Array(2 * n);
+    const energy = new Float64Array(2 * n);
+    const heap = new Heap(2 * n + 16);
     const start = (y0 - top) * MAP_W + x0;
     dist[start] = 0;
     heap.push(0, start);
@@ -1289,33 +1292,42 @@ class Autopilot {
     // Energy is what a trip runs out of, so it costs time too: each unit as many ticks as a
     // full tank and battery buy, spread over a trip.
     const eprice = ex ? 0 : ENERGY_TICKS / Math.max(30, s.fuelmax + s.batmax);
-    const visit = (i, d, h, from) => {
+    const visit = (i, d, h, from, up = false) => {
       if (!goal && i >= baseRow + 45 && i < baseRow + MAP_W) return;
+      const si = up ? n + i : i;
       const ry = top + Math.floor(i / MAP_W);
       const e = h === UP ? fe : h === FALL ? 4 * s.radf : h === DRIVE ? de
         : h === AIR ? ae : ex ? 30 + 26 * s.radf : 50 * (digUse(ry) + s.radf);
       if (ry > 1100) d += e * eprice;
-      if (d < dist[i]) {
-        dist[i] = d;
-        prev[i] = from;
-        how[i] = h;
-        energy[i] = energy[from] + e;
-        heap.push(d, i);
+      if (d < dist[si]) {
+        dist[si] = d;
+        prev[si] = from;
+        how[si] = h;
+        energy[si] = energy[from] + e;
+        heap.push(d, si);
       }
     };
     while (heap.n > 0) {
-      const u = heap.pop();
+      const key = heap.key[0];
+      const su = heap.pop();
+      if (key > dist[su]) continue;
+      const u = su < n ? su : su - n;
       const ux = u % MAP_W;
       const uy = top + ((u - ux) / MAP_W);
-      const du = dist[u];
-      if (goal && goal(u, ux, uy)) { found = u; break; }
+      const du = dist[su];
+      if (goal && goal(u, ux, uy)) { found = su; break; }
       const below = uy + 1 < m[ux].length ? m[ux][uy + 1] : 0;
-      const support = !isOpen(below);
+      // The route changes the map as it goes: a tile entered from below, out of a tile the route
+      // dug, has nothing under it, nor has a tile whose floor the route dug on its way there. The
+      // pod would fall back through it.
+      const support = !isOpen(below) && su < n && !this.dugOnWay(prev, dist, su, u + MAP_W, uy < bottom, n);
+      // The pod's own tile, dug by the route: flying up out of it leaves it open below.
+      const dug = !isOpen(m[ux][uy]);
       // up
       if (uy - 1 >= top && uy - 1 >= 3) {
         const v = m[ux][uy - 1];
         if (isOpen(v) && (ex || v !== MAGMA) && !this.avoided(ux, uy - 1)) {
-          visit(u - MAP_W, du + fly, UP, u);
+          visit(u - MAP_W, du + fly, UP, su, dug);
         }
       }
       // down
@@ -1326,7 +1338,7 @@ class Autopilot {
           // which needs no footing, then lands and digs on.
           if (s.iceb > 0 && !this.avoided(ux, uy + 1)) {
             const c = this.digCost(s, ux, uy + 1, 0, true, tpd, true);
-            if (c < Infinity) visit(u + MAP_W, du + c, DIG_DOWN, u);
+            if (c < Infinity) visit(u + MAP_W, du + c, DIG_DOWN, su);
           }
         } else if (isOpen(v)) {
           // A fall can be stopped at any row by flying, so each tile fallen into must be safe,
@@ -1334,7 +1346,7 @@ class Autopilot {
           // and turn off it, or hover over the magma and freeze it.
           if ((ex || v !== MAGMA) && (uy + 1 < 3000 || ex) && this.heatOk(s, uy + 1, 0, 100)
               && (ex ? safeFall(ux, uy) : m[ux][uy + 1] !== MAGMA)) {
-            visit(u + MAP_W, du + 4, FALL, u);
+            visit(u + MAP_W, du + 4, FALL, su);
           }
         } else if (!this.avoided(ux, uy + 1) && (uy > 4 || ux === SHAFT_X || this.openSurface)) {
           // The surface is broken only by the main shaft, unless the pod is stuck without it.
@@ -1348,7 +1360,7 @@ class Autopilot {
           const blast = !fallBad && ux === SHAFT_X && !ex ? this.shaftBlast(s, ux, uy, v, tpd) : null;
           let cc = ux === SHAFT_X && !ex ? 0.5 * c : c;
           if (blast) cc = Math.min(cc, blast.cost);
-          if (cc < Infinity) visit(u + MAP_W, du + cc, DIG_DOWN, u);
+          if (cc < Infinity) visit(u + MAP_W, du + cc, DIG_DOWN, su);
         }
       }
       // sideways
@@ -1360,27 +1372,38 @@ class Autopilot {
         if (v === MAGMA && !ex && s.iceb > 0 && support && uy >= 5) {
           if (nOpenBelow && !safeFall(nx, uy)) continue;
           const c = this.digCost(s, nx, uy, 0, false, tpd, true);
-          if (c < Infinity) visit(u + dx, du + c, DIG_SIDE, u);
+          if (c < Infinity) visit(u + dx, du + c, DIG_SIDE, su);
         } else if (isOpen(v)) {
           if (!ex && v === MAGMA) continue;
           if (nOpenBelow && !safeFall(nx, uy)) {
             // At the surface, a deep drop such as the main shaft's mouth is crossed in the air.
-            if (uy <= 4) visit(u + dx, du + 18, AIR, u);
+            if (uy <= 4) visit(u + dx, du + 18, AIR, su);
             continue;
           }
           // In the air the pod sinks a little between presses of Up: that is a fall too.
           if (!support && !this.heatOk(s, uy + 1, 0, 100)) continue;
-          visit(u + dx, du + (support ? 11 : 18), support ? DRIVE : AIR, u);
+          visit(u + dx, du + (support ? 11 : 18), support ? DRIVE : AIR, su);
         } else if (support && uy >= 6) {
           const fallBad = nOpenBelow && !safeFall(nx, uy);
           const freeze = fallBad && !ex && s.iceb > 0 && m[nx][uy + 1] === MAGMA;
           if (fallBad && !freeze) continue;
           const c = this.digCost(s, nx, uy, v, false, tpd, freeze);
-          if (c < Infinity) visit(u + dx, du + c, DIG_SIDE, u);
+          if (c < Infinity) visit(u + dx, du + c, DIG_SIDE, su);
         }
       }
     }
     return { dist, prev, how, energy, top, rows, found };
+  }
+
+  /**
+   * Whether the route searched to state su dug tile f on its way: f was reached first, and lies on
+   * su's route. Routes are short where it matters, a pocket above a tunnel, so the walk back stops
+   * after 64 tiles. States n and up are the tiles' second states.
+   */
+  dugOnWay(prev, dist, su, f, inside, n) {
+    if (!inside || !(Math.min(dist[f], dist[n + f]) <= dist[su])) return false;
+    for (let j = prev[su], k = 0; j >= 0 && k < 64; j = prev[j], k++) if ((j < n ? j : j - n) === f) return true;
+    return false;
   }
 
   /**
@@ -1563,9 +1586,11 @@ class Autopilot {
   /** The tiles of the route to tile i, from the pod's own. */
   route(plan, i) {
     const out = [];
+    const n = plan.rows * MAP_W;
     for (let j = i; j >= 0; j = plan.prev[j]) {
-      const x = j % MAP_W;
-      out.push({ x, y: plan.top + (j - x) / MAP_W, how: plan.how[j] });
+      const t = j < n ? j : j - n;
+      const x = t % MAP_W;
+      out.push({ x, y: plan.top + (t - x) / MAP_W, how: plan.how[j] });
       if (plan.prev[j] < 0) break;
     }
     return out.reverse();
@@ -1614,6 +1639,13 @@ class Autopilot {
     if (drop && dropRow > heatRow(s) && !this.heatOk(s, dropRow, 0, 100)) {
       this.path = null;
       this.keys(s, { up: true });
+      return;
+    }
+    // A tile on the way that has closed since the plan, as earthquakes shuffle them deep down:
+    // plan again at once rather than push against it until the pod counts as stuck.
+    if ((next.how === UP || next.how === FALL || next.how === DRIVE || next.how === AIR) && !isOpen(tv)) {
+      this.path = null;
+      this.keys(s);
       return;
     }
     switch (next.how) {
