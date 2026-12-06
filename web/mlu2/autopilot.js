@@ -194,6 +194,14 @@ const EXP2 = {
   hop1: 2606, hop2: 3084, dig3: 3637, hill3: 3640, stage: 3988, out3: 3997, base3: 4000,
   dig4: 4017, dive: 4090, winX: 4985, row: 5, deepRow: 42,
 };
+/**
+ * The nearest Teleporter 2 landing to the end of the tunnel under Hill 3 that counts as staged.
+ * The game records the furthest column only when the view scrolls, and after Teleporter 2 drops
+ * the pod at column x the next scroll east comes 7 to 9 columns on: a tunnel finished after such
+ * a drop can leave the furthest column at 3,981 for good, since one more scroll would cross
+ * column 3,990.
+ */
+const STAGE_LAND = EXP2.stage - 9;
 /** The upgrade tiers the endgame expedition needs before buying its kit. */
 /** Upgrade tiers needed at Base 2 before starting the endgame expedition (Battery 6 = 6,000 MW). */
 const EXP2_TIERS = { engine: 7, radiator: 5, drillx: 6, batx: 6 };
@@ -210,6 +218,26 @@ const GLIDE_RUN = 10;
 /** Columns either side of the pod that a route search covers. */
 const REACH = 560;
 const ROWS = 100;
+
+/** The Radiation Bomb's changes: tile kind to [what it becomes, chance], one roll a bomb. */
+const RAD_CHAIN = new Map([[0, [3, 0.5]], [1, [18, 0.05]], [4, [15, 0.15]], [5, [14, 0.25]],
+  [6, [10, 0.5]], [10, [20, 0.2]], [11, [21, 0.15]], [14, [18, 0.5]], [15, [26, 0.12]],
+  [17, [25, 0.15]], [18, [24, 0.3]], [22, [27, 0.22]], [29, [5, 0.4]], [30, [14, 0.3]],
+  [31, [29, 0.5]]]);
+/** Radiation Bombs bought for one site, and the fewest worth setting off at one. */
+const RAD_BOMBS = 8;
+const RAD_MIN = 4;
+/**
+ * The tiles a Radiation Bomb reaches, as offsets from the pod's tile: those whose top-left corner
+ * lies within 360 pixels of the pod's screen point, 30 pixels right of and 40 below that corner,
+ * on a screen with the pod 7 columns from its left and 4 rows from its top.
+ */
+const RAD_DISC = [];
+for (let di = -7; di <= 8; di++) {
+  for (let dj = -4; dj <= 7; dj++) {
+    if (Math.round(Math.hypot(50 * di - 30, 50 * dj - 40)) <= 360) RAD_DISC.push([di, dj]);
+  }
+}
 
 // ---- What to buy ------------------------------------------------------------------------------
 
@@ -405,6 +433,16 @@ class Autopilot {
     const xmax = this.lossXmax ?? s.xmax;
     this.lossBase = undefined;
     this.lossXmax = undefined;
+    // A loss in the Mountain is counted: the next try keeps another reserve of Ice Bombs (see
+    // sealGap). What the lost pod was in the middle of is forgotten.
+    if (this.exp2?.active && base === 2) {
+      if (this.game) this.game.mtnLosses = (this.game.mtnLosses ?? 0) + 1;
+      this.exp2.nanoHeal = false;
+      this.exp2.droppingToY = 0;
+      this.exp2.dropAtX = undefined;
+      this.exp2.laserHits = 0;
+      this.exp2.gapBlasts = 0;
+    }
     if (this.exp2?.active && base === 1) {
       this.exp2.go = false;
       if (xmax < 3500 && ++this.exp2.fails >= 4) this.exp2 = { active: false, restUntil: this.tickNo + 100000 };
@@ -523,6 +561,7 @@ class Autopilot {
     if (this.danger(s)) return;
     if (this.dodge(s)) return;
     this.dodging = false;
+    if (this.radFire(s)) return;
     if (this.beam(s)) return;
     // Rain starting or stopping changes the best way, along the surface above all: planned again.
     if (s.rain !== this.lastRain) {
@@ -692,6 +731,7 @@ class Autopilot {
     this.trip = { money: s.money, start: s.time, depart: this.depart, why: '', deepest: 0, hull0: s.hull,
       drill0: s.drill, fuelmax0: s.fuelmax, hullmax0: s.hullmax, tempmax0: s.tempmax, sawMega: false };
     this.noWay = undefined;
+    this.radAt = null;
   }
 
   // ---- temperature ----
@@ -917,6 +957,10 @@ class Autopilot {
     // A move to warmer ground, planned while checking the frost.
     if (this.path) return;
     const left = (this.late ? this.late.leave : this.tripEnd) - s.time;
+    // With Radiation Bombs in hand on a trip from the second base, the best places to set them
+    // off are targets too.
+    this.radSites = s.baseidx === 1 && s.radb >= RAD_MIN && !this.late
+      ? this.radSitesIn(s, 2000, this.b2East ? 3599 : 2999) : null;
     let fwd = this.search(s, s.iposx, s.iposy, home, left);
     if (this.missionFails(s)) {
       // The mission ends at the next base, finished or not: with too few of a wanted mineral in
@@ -962,9 +1006,155 @@ class Autopilot {
     this.path = this.route(fwd, fwd.best);
     this.at = 1;
     this.goalScore = fwd.bestScore;
-    this.goal = `Digging for ${fwd.bestName} at ${this.where((fwd.best % this.win.w) + x0, Math.floor(fwd.best / this.win.w))}`;
+    const bx2 = (fwd.best % this.win.w) + x0;
+    const by2 = Math.floor(fwd.best / this.win.w);
+    if (fwd.radSite) {
+      this.radAt = { x: bx2, y: by2 };
+      this.goal = `Going to set off Radiation Bombs at ${this.where(bx2, by2)}`;
+    } else {
+      this.goal = `Digging for ${fwd.bestName} at ${this.where(bx2, by2)}`;
+    }
     if (this.trip && fwd.bestName.startsWith('the Mega')) this.trip.sawMega = true;
     this.status = this.goal;
+  }
+
+  /**
+   * The expected gain in sale value from n Radiation Bombs on a tile of kind v: each bomb rolls
+   * once for every tile, so the chain marble to topaz to diamond to Starstone runs over several.
+   * Minerals whose radiation alone passes the shielding's limit can never be carried: no gain.
+   */
+  radGain(s, v, n) {
+    const key = `${v}/${n}/${s.biomax}`;
+    this.radCache = this.radCache ?? new Map();
+    const c = this.radCache.get(key);
+    if (c !== undefined) return c;
+    const sale = (u) => (u >= 1 && u <= 27 && getRx(u) <= s.biomax
+      ? Math.floor((getPrice(u) * s.money_factor) / 10) * (u === 27 ? 0.3 : 1) : 0);
+    let dist = new Map([[v, 1]]);
+    for (let k = 0; k < n; k++) {
+      const nd = new Map();
+      for (const [u, p] of dist) {
+        const t = RAD_CHAIN.get(u);
+        if (!t) {
+          nd.set(u, (nd.get(u) ?? 0) + p);
+          continue;
+        }
+        nd.set(t[0], (nd.get(t[0]) ?? 0) + p * t[1]);
+        nd.set(u, (nd.get(u) ?? 0) + p * (1 - t[1]));
+      }
+      dist = nd;
+    }
+    let val = 0;
+    for (const [u, p] of dist) val += p * sale(u);
+    const g = Math.max(0, val - sale(v));
+    this.radCache.set(key, g);
+    return g;
+  }
+
+  /** The expected gain of n bombs set off with the pod standing at (x, y). */
+  radSiteWorth(s, x, y, n) {
+    const key = `${n}/${s.biomax}`;
+    if (this.radTableKey !== key) {
+      this.radTableKey = key;
+      this.radTable = new Float64Array(256);
+      for (let v = 0; v < 256; v++) this.radTable[v] = this.radGain(s, v, n);
+    }
+    const tab = this.radTable;
+    const m = s.map;
+    let g = 0;
+    for (const [di, dj] of RAD_DISC) {
+      const i = x + di;
+      const j = y + dj;
+      if (i < 0 || i > 4999 || j < 5 || j > 99) continue;
+      g += tab[m[i][j] & 255];
+    }
+    return g;
+  }
+
+  /** Whether the pod can dig deep enough, and carry radioactive minerals, to farm with bombs. */
+  radReady(s) {
+    return s.baseidx === 1 && s.baseok[1] && s.engine >= 6 && s.drillx >= 5 && s.fuelmax >= 2000
+      && s.biox >= 5;
+  }
+
+  /**
+   * Whether the money is being kept for Radiation Bombs: fewer than four in hand, too little to
+   * buy enough, and a place in reach that would repay a set four times over.
+   */
+  radSaving(s) {
+    if (!this.radReady(s) || s.radb >= RAD_MIN) return false;
+    const spare = s.money - this.upkeep(s);
+    if (s.radb + Math.floor(spare / GADGETPRICE[9]) >= RAD_MIN) return false;
+    return this.radWorthBuying(s);
+  }
+
+  /** Whether a place within the next trip's reach would repay a set of bombs four times over. */
+  radWorthBuying(s) {
+    const v = this.visit;
+    if (v.radOk !== undefined) return v.radOk;
+    const bx = BASEX[1];
+    const x0 = 2000;
+    const x1 = Math.min(bx + 605, this.b2East ? 3599 : 2999);
+    let best = 0;
+    for (let x = x0 + 7; x <= x1 - 8; x += 2) {
+      if (Math.abs(x - bx) < 10) continue;
+      for (let y = 40; y <= 92; y += 2) best = Math.max(best, this.radSiteWorth(s, x, y, RAD_BOMBS));
+    }
+    v.radOk = best > 4 * RAD_BOMBS * GADGETPRICE[9];
+    return v.radOk;
+  }
+
+  /**
+   * What the bombs in hand would gain at each place across the columns the trips cover, by
+   * column × 100 + row, where it would repay them four times over and the pod can stand: worked
+   * out once a trip, and again whenever the number in hand changes. The route search then goes
+   * for the place that pays best for the ticks it is from the pod, among those it can reach.
+   */
+  radSitesIn(s, x0, x1) {
+    const n = Math.min(s.radb, 12);
+    const key = `${this.stats.trips}/${n}/${x0}/${x1}`;
+    if (this.radKey !== key) {
+      this.radKey = key;
+      this.radW = this.radW ?? new Float32Array(5000 * 100);
+      this.radW.fill(0);
+      for (let x = x0 + 7; x <= x1 - 8; x++) {
+        if (Math.abs(x - BASEX[s.baseidx]) < 10) continue;
+        for (let y = 40; y <= 92; y++) {
+          if (isOpen(s.map[x][y + 1])) continue;
+          const w = this.radSiteWorth(s, x, y, n);
+          if (w > 4 * n * GADGETPRICE[9]) this.radW[x * 100 + y] = w;
+        }
+      }
+    }
+    return this.radW;
+  }
+
+  /**
+   * At the place chosen, standing, the Radiation Bombs are set off one after another, each
+   * once the last has done its work; then the trip plans again, for what they made.
+   */
+  radFire(s) {
+    if (!this.radAt) return false;
+    if (s.radb <= 0 && !s.rbomb) {
+      this.radAt = null;
+      this.path = null;
+      return false;
+    }
+    if (!this.goal?.startsWith('Going to set off')) return false;
+    if (Math.abs(s.iposx - this.radAt.x) > 1 || Math.abs(s.iposy - this.radAt.y) > 1) return false;
+    if (s.mode !== 1 || s.digtimr !== 0) return false;
+    this.keys(s);
+    this.path = null;
+    this.status = `Setting off Radiation Bombs (${s.radb} left)`;
+    if (!s.rbomb && s.radb > 0 && s.battery + s.fuel >= 150 + 200) {
+      this.tap(s, K.D3);
+      this.stats.radBombs = (this.stats.radBombs ?? 0) + 1;
+    } else if (!s.rbomb) {
+      // Too little energy left for another: the rest are kept.
+      this.radAt = null;
+      return false;
+    }
+    return true;
   }
 
   idx(x, y) {
@@ -1798,6 +1988,28 @@ class Autopilot {
           }
         }
       }
+      // A place to set off the Radiation Bombs in hand: its expected gain against the ticks to get
+      // there and set them all off, with the energy they take. Never the pod's own tile: a pod
+      // that cannot set them off where it is (not standing) would plan the same empty route
+      // there every tick.
+      if (!goal && this.radSites && uI !== start) {
+        const siteW = this.radSites[ux * 100 + uy];
+        if (siteW > 0) {
+          const h = hb[uI];
+          const nb = s.radb;
+          const tf = du + 32 * nb;
+          const fuelPad = s.fuelmax >= 1000 ? 15 : 3;
+          const eNeed = energy[uI] + 150 * nb + 1.35 * hbe[uI] + idleUse(s) * (tf + h) + fuelPad;
+          if (h < Infinity && eNeed < budget && this.returnOk(s, tf, h, ux, uy, budget - eNeed)) {
+            const score = siteW / (tf + 30);
+            if (score > bestScore) {
+              bestScore = score;
+              best = uI;
+              bestName = -1;
+            }
+          }
+        }
+      }
       // A tile dug: it is a target if worth it.
       const hw = how[uI];
       if (!goal && (hw === DIG_DOWN || hw === DIG_SIDE) && uI !== start) {
@@ -1944,7 +2156,8 @@ class Autopilot {
     }
     if (goal && !goal.test && best < 0) best = far;
     if (wanted) this.missionReach = wanted;
-    return { dist, energy, prev, how, hb, best, bestScore, bestName: this.tileName(bestName) };
+    return { dist, energy, prev, how, hb, best, bestScore, radSite: bestName === -1,
+      bestName: bestName === -1 ? 'a place for Radiation Bombs' : this.tileName(bestName) };
   }
 
   tileName(v) {
@@ -2901,7 +3114,7 @@ class Autopilot {
   exp2Needs(s) {
     const land = this.tunnel2Landing(s);
     const weapon = this.nextWeapon(s);
-    const staged = !weapon && land !== null && land.x >= EXP2.stage - 5;
+    const staged = !weapon && land !== null && land.x >= STAGE_LAND;
     // Stage 0 (Power Weapon Raids) only needs a lean raid kit (2 Tel 1, 2 Tel 2, 18 Shields,
     // 4 Hull Repairs, 1 Drill Repair, 6 TNT, 16 Dyn — zero Ice Bombs, costing ~$546k total);
     // once all 3 weapons are collected, buy the full Mountain kit.
@@ -2934,11 +3147,11 @@ class Autopilot {
 
   /** Next gadget to buy for the endgame expedition at Base 2, or null. */
   exp2Kit(s) {
-    if (!this.exp2Ready(s)) return null;
+    if (!this.exp2Ready(s) || this.radSaving(s)) return null;
     const needs = this.exp2Needs(s);
     const land = this.tunnel2Landing(s);
     const weapon = this.nextWeapon(s);
-    const staged = !weapon && land !== null && land.x >= EXP2.stage - 5;
+    const staged = !weapon && land !== null && land.x >= STAGE_LAND;
     // Once staged, past 3,500, or launching/running a Stage 0 weapon raid, keep only a small refuel margin.
     const keep = staged || s.xmax >= 3500 || (weapon && (this.exp2?.active || weapon.id === 58))
       ? Math.min(30000, this.upkeep(s) * 0.25) : this.upkeep(s);
@@ -2960,6 +3173,12 @@ class Autopilot {
         return { tab: 3, row: n.row, name: n.name, price: n.price };
       }
     }
+    // With the Mountain's kit complete and the money to spare, the 10,000 MW battery: nothing is
+    // refuelled beyond column 3,990, and the laser that cuts through the Mountain runs on energy.
+    const bat7 = getUpgradePrice(7 * X + 6);
+    if (!weapon && cost === 0 && s.batx < 7 && !s.upgrades[X][6] && s.money - bat7 >= keep) {
+      return { tab: 2, col: X, row: 6, name: 'batx 7', price: bat7 };
+    }
     return null;
   }
 
@@ -2977,7 +3196,7 @@ class Autopilot {
     const work = { hi: s.tempmax - 15, lo: s.tempmin };
     const land = this.tunnel2Landing(s);
     const weapon = this.nextWeapon(s);
-    const staged = !weapon && land !== null && land.x >= EXP2.stage - 5;
+    const staged = !weapon && land !== null && land.x >= STAGE_LAND;
     const tx = weapon ? weapon.x : staged ? EXP2.base3 : land ? land.x : EXP2.dig3 + 60;
     const ty = weapon ? 25 : EXP2.row;
     const at = (m, x, y, L) => {
@@ -3119,6 +3338,33 @@ class Autopilot {
   }
 
   /**
+   * How far apart two magma crossings on the Mountain's row 5 may lie for the pod to take them
+   * as one, swimming the tunnel between them and sealing once behind the second. Each seal
+   * takes an Ice Bomb and the pod carries 20; a pod that leaves the Magma Chimney with none has
+   * its magma follow it down the tunnel to the exit, which no hull or stock of Shields outlasts.
+   * So the pod counts the crossings still ahead on row 5, short of the exit's own stream, as
+   * groups no more than the gap apart, and widens the gap from 6 columns until its Ice Bombs
+   * cover the groups, the seal in hand and three to spare, or the gap is 30. A loaded game would
+   * go the same way: after each loss in the Mountain the pod keeps two to spare instead, and
+   * three again after the next, so that the crossings pair up differently.
+   */
+  sealGap(s, ix) {
+    const mm = s.mapmode;
+    const spare = (this.game?.mtnLosses ?? 0) % 2 === 0 ? 4 : 3;
+    for (const gap of [6, 10, 14, 18, 22, 26, 30]) {
+      let groups = 0;
+      let last = -99;
+      for (let x = ix + 1; x < EXP2.winX - 20; x++) {
+        if (mm[x][EXP2.row] !== MAGMA) continue;
+        if (x - last > gap) groups++;
+        last = x;
+      }
+      if (groups + spare <= s.iceb || gap === 30) return gap;
+    }
+    return 6;
+  }
+
+  /**
    * Whether the surface at column x, at minute m of the day, is too hot for the radiator once
    * flowing magma on screen adds its 100 degrees, as it does around the third base.
    */
@@ -3201,7 +3447,14 @@ class Autopilot {
     if (s.hull >= 250 && s.hullfix > 0 && s.digtimr === 0) this.tap(s, K.A);
     // Hold still while an Ice Bomb is expanding (15 ticks) OR while night-cold auto-freeze
     // (s.freezetimr, cols > 4,400 when temp < -300 F) is about to harden all surrounding magma for free!
-    if (s.ibomb || (s.freezetimr > 0 && (ix < 3000 || ix > 4400))) {
+    // A pulsed Laser Cannon burst (see mountainLaser, step 1) goes on meanwhile: it holds the pod
+    // still too, and left alone its charge would run out after a single hit.
+    const pulsing = s.cannonx && s.lasertimr > 0 && s.mode === 1;
+    // The night's cold never hardens the pod's own tile. A pod standing in magma does not wait
+    // for it: its magma would flood the tile the laser has just opened, the cold would harden
+    // that tile again before the pod moved in, and the pod would cut the same tile for ever.
+    const freezeWait = s.freezetimr > 0 && (ix < 3000 || ix > 4400) && s.map[ix][iy] !== MAGMA;
+    if (!pulsing && (s.ibomb || freezeWait)) {
       this.keys(s, { up: isOpen(s.map[ix][iy + 1]) && s.posy > iy + 0.05 });
       this.status = s.ibomb ? 'Endgame: waiting for magma to freeze' : 'Endgame: night-freezing surrounding magma';
       return;
@@ -3303,7 +3556,8 @@ class Autopilot {
           }
         }
         if (!badSeal && s.cannon && iy >= 5 && iy <= 10) {
-          for (let dx = 1; dx <= 6 && ix + dx < 5000 && !badSeal; dx++) {
+          const gap = iy === EXP2.row ? this.sealGap(s, ix) : 6;
+          for (let dx = 1; dx <= gap && ix + dx < 5000 && !badSeal; dx++) {
             const v = s.map[ix + dx][iy];
             if (v >= 75 && v <= 78) badSeal = true;
             if (dx <= 4 && s.mapmode[ix + dx][iy - 1] === MAGMA) badSeal = true;
@@ -3357,7 +3611,7 @@ class Autopilot {
     // Stage 1A: On Base 2 surface -> Teleporter 2 into Hill 3 tunnel, or Teleporter 1 over volcanoes.
     if (ix < 3050) {
       const land = this.tunnel2Landing(s);
-      const staged = land !== null && land.x >= EXP2.stage - 5;
+      const staged = land !== null && land.x >= STAGE_LAND;
       if (land && (s.tel2 >= 2 || (staged && s.tel2 >= 1))) {
         // For the last leg, the surface at the third base must not be too hot to reach now, with
         // flowing magma's 100 degrees: else back into the second base for a cooler departure.
@@ -3661,7 +3915,7 @@ class Autopilot {
     const h3Lim = { hi: s.tempmax - 15, lo: s.tempmin, loTransit: s.tempmin };
     if (!e.finalPush && s.baseok[1]) {
       const land = this.tunnel2Landing(s);
-      const doneStage = ix >= EXP2.stage - 3 && land !== null && land.x >= EXP2.stage - 6;
+      const doneStage = ix >= EXP2.stage - 3 && land !== null && land.x >= STAGE_LAND;
       const why = doneStage ? 'staged before 3990'
         : (s.shield <= 2 && !s.shieldx) ? 'low on shields'
         : this.tunnelHome(s, h3Lim);
@@ -3740,20 +3994,36 @@ class Autopilot {
     const m = s.map;
 
     // 1. Finish any active Laser Cannon charge/shot without moving (moving cancels s.mode === 1).
-    //    Once the final hit fires at lasertimr === 7 (lasertimr <= 6 while firing), the remaining
-    //    6 ticks deal zero hits and only burn 12 energy; tap Up for 1 tick to cut the dead tail!
+    //    The beam lands a hit each time the charge runs down onto 7 (mod 8), and the cannon charges
+    //    again whenever D is pressed, even while it fires. So the pod pulses the cannon: it charges
+    //    to 8, lets go for one tick (the charge falls to 7 and a hit lands), presses D for one tick
+    //    (back to 8), lets go again, and so on. A hit then costs 3 energy and 2 ticks after the
+    //    first, where running a full charge down costs about 22 energy and 16 ticks a hit: an
+    //    obsidian tile takes about 25 energy instead of 130. At 130 a tile the 12,000 energy on
+    //    board cuts some 90 tiles, and Obsidian Mass 1 can put 180 of them on row 5 with no lava
+    //    rock to recharge from, which emptied the tank at its centre every time.
+    //    Once the last hit has landed (lasertimr === 7 while firing), the rest of the charge deals
+    //    no hits and only burns energy; tap Up for 1 tick to cut the dead tail!
     if (s.cannonx) {
-      if (s.laser_bar && s.lasertimr >= (e.laserCharge ?? 48)) {
-        this.hold(s, K.D, false);
-      }
-      if (!s.laser_bar && s.lasertimr > 0 && s.lasertimr <= 7) {
+      if (s.laser_bar) {
+        if (s.lasertimr >= 8) {
+          this.hold(s, K.D, false);
+          e.laserHits = (e.laserHits ?? 1) - 1;
+        }
+      } else if (s.lasertimr > 0 && s.lasertimr <= 7) {
+        this.keys(s);
+        if (s.lasertimr === 7 && (e.laserHits ?? 0) > 0 && s.mode === 1 && s.battery + s.fuel > 8) {
+          this.hold(s, K.D, true);
+          this.status = `Endgame: firing Laser Cannon on row ${iy}`;
+          return;
+        }
         this.hold(s, K.D, false);
         this.keys(s, { up: true });
         this.status = 'Endgame: ending Laser Cannon cooldown';
         return;
       }
       this.keys(s);
-      this.status = 'Endgame: firing Laser Cannon on row 5';
+      this.status = `Endgame: firing Laser Cannon on row ${iy}`;
       return;
     }
     this.hold(s, K.D, false);
@@ -3773,6 +4043,19 @@ class Autopilot {
     //    to reset the clock to a fresh cold night, Teleporter 2 straight back into (s.xmax, j)!
     //    Otherwise drive east to col 4,004 (past Base 3 nodig) and dig down to row 5.
     if (iy <= 4 && ix <= 4005) {
+      // A loaded game starts beside the base at the departure time saved, which was chosen for
+      // another leg and may be a hot one. If it is not within 20 minutes of the time the pod
+      // would choose now, it goes back into the base and chooses again.
+      if (s.baseok[2] && ix >= EXP2.base3 && ix <= EXP2.base3 + 4 && !s.flame) {
+        const now = clockAt(s, 0).m;
+        const want = this.mountainDepart(s);
+        const off = Math.min((now - want + DAY_MIN) % DAY_MIN, (want - now + DAY_MIN) % DAY_MIN);
+        if (off > 20) {
+          this.keys(s, { left: true });
+          this.status = 'Endgame: returning to Base 3 for a cooler departure';
+          return;
+        }
+      }
       let tel2Row = -1;
       if (s.xmax >= 4020 && s.tel2 > 0) {
         for (let j = 5; j <= 12; j++) {
@@ -3887,7 +4170,12 @@ class Autopilot {
     // 5b. Dodge LONG Row-4 horizontal magma veins (>= 5 cols wide, which would pour down onto Row 5
     //     for 5+ tiles and cannot be sealed!): drop 1 row to Row 6 ONLY if Row 6 ahead is not itself
     //     a magma lake, so solid Row 5 shields us 100% dry!
-    if (iy === 5 && m[ix][5] === SPACE && ix >= 4008 && (ix < 4695 || (ix >= 4748 && ix < 4970))) {
+    //     Only as far as Obsidian Mass 1 reaches (column 4,300), where row 6 is mostly solid. East
+    //     of it the rows under row 5 are riddled with magma pockets: every one the pod opens down
+    //     there takes an Ice Bomb and a dynamite, whose blast opens the next and drops the pod a
+    //     row further, and one duck cost 8 Ice Bombs in 90 columns. Under such a vein the pod
+    //     now stays on row 5 and swims its width with the Shield up.
+    if (iy === 5 && m[ix][5] === SPACE && ix >= 4008 && ix < 4300) {
       let row4VeinAhead = false;
       for (let dx = 1; dx <= 3 && ix + dx + 4 < 5000; dx++) {
         if (s.mapmode[ix + dx][4] === MAGMA
@@ -4025,6 +4313,9 @@ class Autopilot {
           if (m[s.xmax][j] === SPACE) { tel2Land = j; break; }
         }
       }
+      // The Teleporter 2 back drops the pod into the first open tile of the furthest column, and
+      // it falls from there: a dry shaft down to the pod's row is as good as landing on it.
+      while (tel2Land >= 5 && tel2Land < iy && m[s.xmax][tel2Land + 1] === SPACE) tel2Land++;
       const canNightReset = tel2Land === iy && s.digtimr === 0 && s.fuel + s.battery > 750;
       const postChimneyLow = ix >= 4748 && s.shield <= 5;
       const travelTempCap = canNightReset ? 60 : (postChimneyLow ? 420 : (ix >= 4645 && s.shield <= 2 ? 280 : 100));
@@ -4041,13 +4332,37 @@ class Autopilot {
       const rockLeft = Math.max(0, EXP2.winX - Math.max(ix, 4290));
       const estMinsLeft = Math.ceil((obsLeft * 95 + rockLeft * 18 + 1500) / TICKS_PER_MIN);
       const nearChimney = ix >= 4645 && ix < 4702 && s.shield <= 10;
-      const needHeal = s.shield < 14 || nearChimney || postChimneyLow;
+      // The magma crossing next ahead, if it starts within 10 columns: the tiles of this row that
+      // are magma or lie under magma, taken as one crossing while no further apart than the pod
+      // seals them (see sealGap). A single vein keeps the pod in magma some 95 ticks, at 10
+      // damage a tick; a pair five columns apart some 190; a wider one about 11 ticks a column
+      // more. Shields first, 200 ticks each, the hull must take the rest: a pod with less hull
+      // left than that heals first, whatever the fixed marks below say. (With 816 damage of
+      // 2,000 and no Shield, a pod used to set out on a 119-tick crossing and die 3 ticks short.)
+      let crossFirst = -1;
+      let crossLast = -1;
+      const crossGap = iy === EXP2.row ? this.sealGap(s, ix) : 6;
+      for (let x = ix + 1; x <= Math.min(EXP2.winX, ix + 80); x++) {
+        const wet = s.mapmode[x][iy] === MAGMA || s.mapmode[x][iy - 1] === MAGMA;
+        if (wet) {
+          if (crossFirst < 0) crossFirst = x;
+          crossLast = x;
+        } else if (crossFirst < 0 ? x - ix > 10 : x - crossLast > crossGap) break;
+      }
+      const crossSpan = crossFirst < 0 ? 0 : crossLast - crossFirst + 1;
+      const crossTicks = crossSpan === 0 ? 0
+        : 95 + 20 * Math.min(crossSpan - 1, 5) + 11 * Math.max(0, crossSpan - 6) - 200 * s.shield;
+      const crossHull = Math.max(0, s.hullmax - (crossTicks * 10 + 60));
+      const crossShort = crossTicks > 0 && s.hull > crossHull;
+      const needHeal = s.shield < 14 || nearChimney || postChimneyLow || crossShort;
       const postChimneyCold = ix >= 4748 && s.shield <= 6 && s.temp <= 0;
-      const healTarget = (nearChimney || postChimneyLow || postChimneyCold || canNightReset) ? 120
+      const healTarget0 = (nearChimney || postChimneyLow || postChimneyCold || canNightReset) ? 120
         : Math.max(200, s.hullmax - 1220);
-      const healStart = (postChimneyLow || postChimneyCold) ? Math.min(450, Math.round(s.hullmax * 0.35))
+      const healTarget = crossShort ? Math.min(healTarget0, Math.max(0, crossHull - 60)) : healTarget0;
+      const healStart0 = (postChimneyLow || postChimneyCold) ? Math.min(450, Math.round(s.hullmax * 0.35))
         : (nearChimney ? Math.min(350, Math.round(s.hullmax * 0.25))
           : (ix >= 4300 && canNightReset && walkBackLR >= 0 ? Math.min(750, s.hullmax - 920) : s.hullmax - 920));
+      const healStart = crossShort ? Math.min(healStart0, crossHull + 1) : healStart0;
       const fuelOk = s.fuel + s.battery > (nearChimney || postChimneyLow ? 500 : 1000)
         || (walkBackLR >= 0 && s.fuel + s.battery > 500);
       const tNowEst = tempAt(clockAt(s, 0).hrs, ix, iy) + 100;
@@ -4144,7 +4459,7 @@ class Autopilot {
     //     with NO walk-back Lava Rock and not enough total energy to reach the next Row-(iy+1) Lava
     //     Rock via Laser Cannon alone, spend surplus TNT when BOTH (wx, iy) and (wx+1, iy) are
     //     Obsidian (0.4 expected tiles/TNT), or as a last ditch on a single Obsidian tile when
-    //     energy < 400, holding fire during the 5-tick cooldown so Laser doesn't waste 130 energy!
+    //     energy < 400, holding fire during the 5-tick cooldown so a pulsed shot is not wasted.
     const desperateTnt = s.fuel + s.battery < 400;
     if (wall && dist === 1 && m[wx][iy] === 33
         && (desperateTnt || (wx + 1 < 5000 && m[wx + 1][iy] === 33))
@@ -4156,7 +4471,8 @@ class Autopilot {
         if (m[x][iy + 1] === 31) break;
         if (m[x][iy] === 33) obsAhead++;
       }
-      if (desperateTnt || s.fuel + s.battery < obsAhead * 145 + 600) {
+      // A pulsed obsidian tile costs about 25 energy (see step 1); 30 allows for the cut tails.
+      if (desperateTnt || s.fuel + s.battery < obsAhead * 30 + 600) {
         let tntMagma = false;
         if (!desperateTnt) {
           for (let dx = -3; dx <= 3 && !tntMagma; dx++) {
@@ -4190,7 +4506,11 @@ class Autopilot {
     //     to climb straight up into Row 4 Victory sky!
     const climbReserve = ix >= 4750 ? Math.max(s.tnt === 0 ? 2 : 0, iy > 5 ? Math.min(3, iy - 5) : 0) : 0;
     const tntClimbReserve = ix >= 4750 ? Math.max(1, iy > 5 ? Math.ceil((iy - 5) / 2) : 0) : 0;
+    //     The pulsed Laser Cannon now opens six tiles in some 20 ticks for 24 energy, as fast as
+    //     the blasts, so the sprint is kept for a pod that cannot fire: one with no floor under
+    //     it or no energy to spare. The explosives stay for the airlocks and the climb out.
     if (s.iceb === 0 && s.mapmode[ix][iy] === MAGMA && wall && dist === 1 && m[wx][iy] !== 33
+        && (!onFloor || s.fuel + s.battery < 300)
         && this.tickNo - (e.lastExplTick ?? -99) >= 5 && s.digtimr === 0) {
       const hover = isOpen(m[ix][iy + 1]) && s.posy > iy + 0.05;
       if (s.tnt > tntClimbReserve && this.noNuke(s, ix, iy, 2)) {
@@ -4219,6 +4539,17 @@ class Autopilot {
       // tile fast (9 ticks) so we clear the vein and seal behind us in a single Shield! If there is
       // an open hole ahead (!floorAhead), blast all tiles up to the next solid footing in 1 shot.
       const inMagmaFast = s.mapmode[ix][iy] === MAGMA && v !== 33 && floorAhead;
+      // A pod that will not seal here swims on: out of Ice Bombs, or with the next crossing near
+      // enough to take as one with this (see sealGap). It then opens as many tiles as a burst
+      // can, each further hit costing 2 ticks in the magma where a fresh shot costs a dozen.
+      let swim = false;
+      if (s.mapmode[ix][iy] === MAGMA && !oneStepSeal) {
+        swim = s.iceb === 0;
+        const gap = iy === EXP2.row ? this.sealGap(s, ix) : 6;
+        for (let dx = 1; dx <= gap && ix + dx < EXP2.winX && !swim; dx++) {
+          if (m[ix + dx][iy] >= 75 && m[ix + dx][iy] <= 78) swim = true;
+        }
+      }
       let needHits;
       // Pre-Vein Dry Laser Piercing: the Laser beam passes straight through magma (75..79)!
       // When standing DRY right against a 1-tile wall holding back a flowing magma vein (75..78):
@@ -4251,7 +4582,7 @@ class Autopilot {
           past++;
         }
         needHits += past;
-      } else if (oneStepSeal || inMagmaFast) {
+      } else if (oneStepSeal || (inMagmaFast && !swim)) {
         needHits = 1;
       } else {
         // Count how many consecutive non-obsidian, non-bomb tiles we can safely blast without
@@ -4273,15 +4604,16 @@ class Autopilot {
         }
         if (needHits === 0) needHits = 1;
       }
-      const charge = Math.min(48, Math.max(8, needHits * 8));
-      const energyNeed = charge * 3 - 14;
+      // Pulsed (see step 1), the first hit costs 9 energy and each one after it 3.
+      needHits = Math.min(6, Math.max(1, needHits));
+      const energyNeed = 6 + needHits * 3;
       if (s.battery + s.fuel > energyNeed + 5) {
         if (!s.right_side) {
           this.keys(s);
           this.tap(s, K.RIGHT);
           return;
         }
-        e.laserCharge = charge;
+        e.laserHits = needHits;
         this.keys(s);
         this.hold(s, K.D, true);
         this.status = `Endgame: lasering ${v === 33 ? 'obsidian' : 'rock'} at col ${wx}, row ${iy}`;
@@ -4525,9 +4857,11 @@ class Autopilot {
       return;
     }
     if (s.baseidx === 2) {
-      // The abandoned base (col 4,000): save once if safe, then leave for the Mountain.
+      // The abandoned base (col 4,000): save once if safe, before the Mountain is begun (see
+      // shouldSave), then leave for the Mountain.
       if (v.step === 'update') {
-        v.step = !this.savedBase3 && s.saves > 0 && s.saveok && this.loadSafe(s) ? 'save' : 'leave';
+        const ok = !this.savedBase3 && s.xmax < EXP2.dig4 && s.saves > 0 && s.saveok;
+        v.step = ok && this.loadSafe(s) ? 'save' : 'leave';
         if (v.step === 'save') this.savedBase3 = true;
       }
     } else if (s.baseidx >= 3) {
@@ -4593,12 +4927,14 @@ class Autopilot {
         if (this.toRow(s, rows[v.fix])) return;
         this.tap(s, K.SPACE);
         if (++v.fix < rows.length) return;
-        if (this.exp?.wantSave && (this.exp.active || this.exp.done) && this.loadSafe(s)) {
+        // No save at the third base once the Mountain is begun (see shouldSave).
+        const begun = s.baseidx === 2 && s.xmax >= EXP2.dig4;
+        if (this.exp?.wantSave && (this.exp.active || this.exp.done) && this.loadSafe(s) && !begun) {
           this.exp.wantSave = false;
           v.step = s.saves > 0 && s.saveok ? 'save' : 'leave';
           return;
         }
-        if (this.exp2?.wantSave && this.exp2.active && this.loadSafe(s)) {
+        if (this.exp2?.wantSave && this.exp2.active && this.loadSafe(s) && !begun) {
           this.exp2.wantSave = false;
           v.step = s.saves > 0 && s.saveok ? 'save' : 'leave';
           return;
@@ -4772,6 +5108,14 @@ class Autopilot {
     if (s.dyn < (s.baseidx === 1 ? 8 : 3) && s.tempmax >= LATE_RADIATOR && spare >= GADGETPRICE[2]) {
       return { tab: 3, row: 2, name: 'dynamite', price: GADGETPRICE[2] };
     }
+    // At the second base, once the pod can dig deep and carry radioactive minerals, Radiation
+    // Bombs, eight at a time, while somewhere in reach would repay them four times over.
+    if (this.radReady(s) && s.radb < RAD_BOMBS && spare >= GADGETPRICE[9]
+        && s.radb + Math.floor(spare / GADGETPRICE[9]) >= RAD_MIN && this.radWorthBuying(s)) {
+      return { tab: 3, row: 9, name: 'a Radiation Bomb', price: GADGETPRICE[9] };
+    }
+    // Until it can pay for four, the money is kept for them.
+    if (this.radSaving(s)) return null;
     // At the second base, once the endgame upgrades (or Stage 0 weapon raid minimums) are in, save
     // for the endgame kit instead of non-essential top-tier upgrades.
     const saving2 = s.baseidx === 1 && s.baseok[1] && (this.exp2UpgradesMet(s) || this.canRaidWeapons(s));
@@ -4825,7 +5169,7 @@ class Autopilot {
     // The gadgets too: the expedition's kit alone is worth $180,000.
     w += s.tel1 * GADGETPRICE[0] + s.tel2 * GADGETPRICE[1] + s.dyn * GADGETPRICE[2] + s.tnt * GADGETPRICE[3]
       + s.shield * GADGETPRICE[4] + s.hullfix * GADGETPRICE[5] + s.drillfix * GADGETPRICE[6]
-      + s.sonb * GADGETPRICE[7] + s.iceb * GADGETPRICE[8]
+      + s.sonb * GADGETPRICE[7] + s.iceb * GADGETPRICE[8] + s.radb * GADGETPRICE[9]
       + (s.coalb === 1 ? GADGETPRICE[10] : 0) + (s.petrolr === 1 ? GADGETPRICE[11] : 0)
       + (s.gasb === 1 ? GADGETPRICE[12] : 0) + (s.nuc === 1 ? GADGETPRICE[13] : 0)
       + (s.nucx === 1 ? GADGETPRICE[14] : 0) + (s.jet === 1 ? GADGETPRICE[15] : 0)
@@ -4861,6 +5205,12 @@ class Autopilot {
     // Never a game that could not go on: the tank full, the money for the next refills, and a
     // safe start when loaded.
     if (s.fuel < s.fuelmax - 1 || s.money < this.upkeep(s) || !this.loadSafe(s)) return false;
+    // Nor once the Mountain is begun. A save made on a night's return to the third base holds a
+    // spent kit and a damaged hull, starts at the time of the departure before, which may be a
+    // hot one, and from column 4,600 on loads with the base itself destroyed: no way back in
+    // to choose a time, to wait out a day or to save again. The save made on first reaching the
+    // base, with the whole kit, is the one to keep.
+    if (s.baseidx === 2 && s.xmax >= EXP2.dig4) return false;
     const last = this.game.saved ? this.game.savedWorth ?? 0 : 0;
     const gain = this.worthNow(s) - last;
     const reserve = 8;
