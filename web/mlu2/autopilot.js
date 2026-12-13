@@ -3376,6 +3376,33 @@ class Autopilot {
   }
 
   /**
+   * Does the flood on row 5 come from a roof stream that costs a whole Shield
+   * just to drive under? Follow connected magma back, since it follows the
+   * pod beyond the last roof tile. A dry pod only counts the wall it is
+   * about to open, and only when it has no way to seal the crossing.
+   */
+  longRoofCrossing(s, ix, wall) {
+    const mm = s.mapmode;
+    const row = EXP2.row;
+    if (ix < 4748 || s.iposy !== row || s.iceb > 1) return false;
+    const wet = mm[ix][row] === MAGMA;
+    if (!wet && (s.iceb > 0 || mm[wall][row - 1] !== MAGMA)) return false;
+    let start = wet ? ix : wall;
+    while (wet && start > 4748 && mm[start - 1][row] === MAGMA) start--;
+    let run = 0;
+    for (let x = start; x < EXP2.winX; x++) {
+      if (mm[x][row - 1] === MAGMA) {
+        run++;
+        if (run * 10 > 200) return true;  // 10 driving ticks per column
+      } else {
+        if (x >= wall) break;
+        run = 0;
+      }
+    }
+    return false;
+  }
+
+  /**
    * How far apart two magma crossings on the Mountain's row 5 may lie for the pod to take them
    * as one, swimming the tunnel between them and sealing once behind the second. Each seal
    * takes an Ice Bomb and the pod carries 20; a pod that leaves the Magma Chimney with none has
@@ -4356,7 +4383,12 @@ class Autopilot {
       while (tel2Land >= 5 && tel2Land < iy && m[s.xmax][tel2Land + 1] === SPACE) tel2Land++;
       const canNightReset = tel2Land === iy && s.digtimr === 0 && s.fuel + s.battery > 750;
       const postChimneyLow = ix >= 4748 && s.shield <= 5;
-      const travelTempCap = canNightReset ? 60 : (postChimneyLow ? 420 : (ix >= 4645 && s.shield <= 2 ? 280 : 100));
+      // With no seals left, allow healing within the radiator's headroom.
+      // The forecast already adds 100 for nearby magma. Allow another 100
+      // for direct contact plus 15 degrees of margin on high-tier radiators.
+      const travelTempCap = canNightReset ? 60 : (postChimneyLow
+        ? (s.iceb === 0 ? Math.max(420, s.tempmax - 115) : 420)
+        : (ix >= 4645 && s.shield <= 2 ? 280 : 100));
       let coolMins = 0;
       for (let dm = 5; dm <= 300; dm += 5) {
         const hrs = clockAt(s, dm * TICKS_PER_MIN).hrs;
@@ -4588,6 +4620,7 @@ class Autopilot {
           if (m[ix + dx][iy] >= 75 && m[ix + dx][iy] <= 78) swim = true;
         }
       }
+      const longSwim = !oneStepSeal && this.longRoofCrossing(s, ix, wx);
       let needHits;
       // Pre-Vein Dry Laser Piercing: the Laser beam passes straight through magma (75..79)!
       // When standing DRY right against a 1-tile wall holding back a flowing magma vein (75..78):
@@ -4620,6 +4653,17 @@ class Autopilot {
           past++;
         }
         needHits += past;
+      } else if (longSwim) {
+        // Look ten columns ahead (half a Shield of driving). Count only solid
+        // targets in range. The beam passes through the flowing tiles for free.
+        // Leave the one-step seal and the exit climb to their usual rules.
+        needHits = 0;
+        const end = Math.min(wx + 10, s.framex + 24, EXP2.winX);
+        for (let x = wx; x < end; x++) {
+          const tile = m[x][iy];
+          if (tile === 33 || (tile >= 51 && tile <= 53)) break;
+          if (!isOpen(tile)) needHits++;
+        }
       } else if (oneStepSeal || (inMagmaFast && !swim)) {
         needHits = 1;
       } else {
@@ -4643,7 +4687,7 @@ class Autopilot {
         if (needHits === 0) needHits = 1;
       }
       // Pulsed (see step 1), the first hit costs 9 energy and each one after it 3.
-      needHits = Math.min(6, Math.max(1, needHits));
+      needHits = Math.min(longSwim ? 10 : 6, Math.max(1, needHits));
       const energyNeed = 6 + needHits * 3;
       if (s.battery + s.fuel > energyNeed + 5) {
         if (!s.right_side) {
