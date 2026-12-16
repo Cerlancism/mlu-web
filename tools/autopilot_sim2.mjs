@@ -15,6 +15,7 @@
 // to prefix-last.sav each time the autopilot saves, and to prefix-b2.sav at its first save in the
 // second base; --load file starts from such a save instead of a new game; --set k=v,... then
 // sets fields of the game state, numbers or true and false, as it leaves the base the first time.
+// --level selects a new game's difficulty (1 Easy, 2 Normal, 3 Hard); --load keeps the save's level.
 
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve, dirname } from 'node:path';
@@ -74,6 +75,7 @@ async function play(seed) {
   };
   let dumpedB2 = false;
   const s = createState({ store, settings: { music: false, sounds: false } });
+  s.level = level;
   if (args.load) {
     // The start page's second row loads the game named.
     saves.set('autopilot', readFileSync(args.load, 'utf8'));
@@ -81,6 +83,8 @@ async function play(seed) {
   }
   for (const c of 'autopilot') keyDown(s, c.toUpperCase().charCodeAt(0));
   keyDown(s, 10);
+  // Loading the in-memory save resolves on the next microtask, without setting storeBusy.
+  if (args.load) await null;
   while (s.storeBusy) await null;
   // A head start for testing the later stages: money to buy the upgrades with.
   if (args.money) s.money = Number(args.money);
