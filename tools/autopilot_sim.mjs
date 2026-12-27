@@ -1,13 +1,14 @@
 // Plays MLU 1 with the autopilot, headless and much faster than real time, to test the autopilot.
 //
 // Usage: node tools/autopilot_sim.mjs [--seed n] [--games n] [--level 1|2|3] [--ticks n] [--log n]
+//         [--tree path/to/web/mlu1]
 //
 // Each game starts a new map, switches the autopilot on and runs until the game is won or lost,
 // the autopilot stalls waiting in the base, or for at most --ticks ticks (default 6,000,000,
 // about 28 hours of game time). The random numbers are seeded, so a game can be replayed. It
 // prints progress every --log ticks (default 200,000) and a line per game: how it ended, the
 // time, the deepest row, the money, the score, the upgrade tiers and the holes dug in the
-// surface besides the main shaft.
+// surface besides the main shaft. Total ticks include the time spent shopping in the base.
 
 import { pathToFileURL } from 'node:url';
 import { resolve, dirname } from 'node:path';
@@ -34,7 +35,8 @@ Math.random = () => {
 };
 
 const here = dirname(fileURLToPath(import.meta.url));
-const mod = (name) => import(pathToFileURL(resolve(here, '../web/mlu1', name)).href);
+const tree = args.tree ? resolve(args.tree) : resolve(here, '../web/mlu1');
+const mod = (name) => import(pathToFileURL(resolve(tree, name)).href);
 const { createState } = await mod('state.js');
 const { keyDown } = await mod('controls.js');
 const { step } = await mod('game.js');
@@ -61,6 +63,7 @@ function play(seed) {
   let deepest = 0;
   let end = 'time limit';
   let ticks = 0;
+  let visits = 0;
   let waited = 0;
   const events = [];
   const seen = new Set();
@@ -69,9 +72,12 @@ function play(seed) {
     seen.add(key);
     events.push(`${(s.time / 216000).toFixed(2)}h ${text}`);
   };
-  for (; ticks < maxTicks; ticks++) {
+  while (ticks < maxTicks) {
     const wasMsg = s.msg;
+    const inBase = s.menu;
     step(s, ap);
+    ticks++;
+    if (!inBase && s.menu) visits++;
     if (!s.menu && s.iposy < 3000) deepest = Math.max(deepest, s.iposy);
     if (s.msg && !wasMsg) {
       end = `lost: ${s.msgstr} at ${ft(s.iposy)} (${ap.status})`;
@@ -92,7 +98,7 @@ function play(seed) {
     for (const m of [1e5, 1e6, 1e7, 1e8]) if (s.money >= m) note(`m${m}`, `${usd(m)}`);
     if (s.explorer) note('explorer', 'super-ship');
     if (s.iposy >= 3000 && !s.menu) note('mantle', `mantle, nux ${s.nux}, ice9 ${s.ice9.toFixed(0)}`);
-    if (ticks % logEvery === 0 && ticks > 0) {
+    if (ticks % logEvery === 0 && ticks < maxTicks) {
       const rate = Math.round(ticks / ((performance.now() - started) / 1000));
       console.log(`  t=${(s.time / 216000).toFixed(2)}h (${rate}/s) row ${s.iposy} deepest ${ft(deepest)} `
         + `${usd(s.money)} tiers ${tiers(s)} fuel ${s.fuel.toFixed(0)}/${s.fuelmax} `
@@ -104,13 +110,13 @@ function play(seed) {
   let holes = 0;
   for (let x = 0; x < s.map.length; x++) if (x !== 44 && s.map[x][5] === 80) holes++;
   return { seed, end, ticks, time: s.time, deepest, money: s.money, score: s.score,
-    tiers: tiers(s), holes, events };
+    tiers: tiers(s), holes, visits, events };
 }
 
 for (let g = 0; g < games; g++) {
   const r = play(seed0 + g);
   console.log(`seed ${r.seed}: ${r.end}; ${(r.time / 216000).toFixed(2)} h game time, `
     + `deepest ${ft(r.deepest)}, ${usd(r.money)}, score ${r.score.toLocaleString('en')}, `
-    + `tiers ${r.tiers}, surface holes ${r.holes}`);
+    + `tiers ${r.tiers}, surface holes ${r.holes}, ${r.ticks} ticks, base visits ${r.visits}`);
   if (games === 1) for (const e of r.events) console.log(`    ${e}`);
 }

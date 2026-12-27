@@ -110,7 +110,7 @@ async function play(seed) {
     seen.add(key);
     events.push(`${clock(s)} t=${ticks} ${text}`);
   };
-  for (; ticks < maxTicks; ticks++) {
+  while (ticks < maxTicks) {
     // Saves and loads finish between ticks, as promises.
     if (s.storeBusy || s.startpage || s.menu) await null;
     const wasMsg = s.msg;
@@ -119,6 +119,7 @@ async function play(seed) {
       toSet = null;
     }
     step(s, ap);
+    ticks++;
     if (s.is_mission && !wasMission) {
       missions.offered++;
       const m = s.mission;
@@ -156,7 +157,7 @@ async function play(seed) {
       if (s.xmax >= c) note(`x${c}`, `column ${c}`);
     }
     for (const m of [1e3, 1e4, 1e5, 1e6, 1e7]) if (s.money >= m) note(`m${m}`, usd(m));
-    if (ticks % logEvery === 0 && ticks > 0) {
+    if (ticks % logEvery === 0 && ticks < maxTicks) {
       const rate = Math.round(ticks / ((performance.now() - started) / 1000));
       console.log(`  t=${ticks} (${rate}/s) ${clock(s)} col ${s.iposx} row ${s.iposy} xmax ${s.xmax} `
         + `${usd(s.money)} tiers ${tiers(s)} fuel ${s.fuel.toFixed(0)}/${s.fuelmax} `
